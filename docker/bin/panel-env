@@ -30,16 +30,19 @@ for cgroup_file in "$cgroup_root/memory.max" "$cgroup_root/memory/memory.limit_i
  [ "$mem_avail_kb" -le "$remaining_kb" ] || mem_avail_kb=$remaining_kb
 done
 
-# Go 面板内存档位(按有效内存总量自动收紧,同时允许 GOMEMLIMIT / GOGC 显式覆盖)
+# Go 面板内存档位(与 openbox-panel/main.go 对齐,按有效内存总量自适应,同时允许 GOMEMLIMIT / GOGC 显式覆盖)
 if [ "$mem_total_kb" -lt 393216 ]; then
- auto_go_mem="24MiB"
- auto_go_gc="35"
+ auto_go_mem="48MiB"
+ auto_go_gc="70"
 elif [ "$mem_total_kb" -lt 786432 ]; then
- auto_go_mem="40MiB"
- auto_go_gc="50"
+ auto_go_mem="88MiB"
+ auto_go_gc="85"
+elif [ "$mem_total_kb" -lt 1572864 ]; then
+ auto_go_mem="176MiB"
+ auto_go_gc="100"
 else
- auto_go_mem="64MiB"
- auto_go_gc="60"
+ auto_go_mem="256MiB"
+ auto_go_gc="100"
 fi
 export OPENBOX_PANEL_GOMEMLIMIT="${OPENBOX_PANEL_GOMEMLIMIT:-${GOMEMLIMIT:-$auto_go_mem}}"
 export OPENBOX_PANEL_GOGC="${OPENBOX_PANEL_GOGC:-${GOGC:-$auto_go_gc}}"

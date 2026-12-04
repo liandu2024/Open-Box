@@ -20,7 +20,10 @@ test('runtime rotation preserves the open writer, bounds archives and keeps rece
   writeFileSync(file, '')
   const inode = statSync(file).ino
   const writer = spawn(process.execPath, ['-e', `const fs=require('node:fs');const fd=fs.openSync('${file}','a');let i=0;setInterval(()=>fs.writeSync(fd,'live-'+(++i)+'\\n'),20)`], { stdio: 'ignore' })
-  const worker = spawn(helper, [], { stdio: ['ignore', 'ignore', 'pipe'] })
+  const worker = spawn(helper, [], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+    env: { ...process.env, OPENBOX_LOG_ROTATE_INTERVAL: '1' },
+  })
   const errors = []
   worker.stderr.on('data', (chunk) => errors.push(chunk.toString()))
   try {
