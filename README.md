@@ -51,64 +51,64 @@ Open-Box 分两部分：**路由器端**装在路由器 / 主机上，是一体�
 
 **概览**：硬件负载（CPU 总负载与各核心、内存与 Open-Box 占用）、网络状态（四个测试站点的延时柱状走势、连接数 / 活跃终端 / 进出站速率与流量实时曲线）、域名过滤统计和按月流量洞察都在一页上；左侧栏同步显示当前运行的内核与实时资源占用。
 
-![面板概览](docs/pic/overview.webp)
+![面板概览](docs/pic/router-overview.webp)
 
 **节点评分**：在概览页按订阅汇总近 24 小时的综合评分、自适应宽度评分柱状历史、可用率、延时 / 抖动与下载带宽，展开订阅即可对齐查看每个节点的评分与状态；评分历史持久化保存，重命名、重启或修改订阅不丢记录。
 
-![节点评分](docs/pic/overview-quality.webp)
+![节点评分](docs/pic/router-quality.webp)
 
 **业务优选**：汇总各策略组近 60 分钟的可靠性改选与性能改选次数，展开有记录的分组可查看最近 10 次改选明细（终端、目标分流与策略链、目标、原节点 → 新节点、更换原因与时间）。
 
-![业务优选](docs/pic/overview-business.webp)
+![业务优选](docs/pic/router-business.webp)
 
 **代理 · 策略**：每个站点集一张卡片，直接看到当前完整策略链（含链式代理前置链路）、节点健康状态圆点与延时。点击节点组预览小点可直接展开对应节点组；展开列表接近可见区域时再按需加载，并保留展开状态。
 
-![代理页策略页签](docs/pic/proxies-policies.webp)
+![代理页策略页签](docs/pic/router-proxies-policies.webp)
 
 **策略穿透**：展开策略后，通过穿透视图可逐层查看站点集、各类型节点组（自动优选 / 手动选择 / 故障转移 / 负载均衡）及下级节点的延时与综合评分。
 
-![策略穿透](docs/pic/proxies-penetration.webp)
+![策略穿透](docs/pic/router-proxies-penetration.webp)
 
 **节点悬浮窗 · 解锁检测**：悬停或点击节点延时 / 评分胶囊可打开「延时、带宽、评分、解锁、节点、风险」6 页签悬浮窗，一屏查看 6 项流媒体（TikTok、Amazon Prime、Disney+、Netflix、HBO MAX、4GTV）与 6 项 AI（ChatGPT、Claude、Gemini、Copilot、Grok、Dola）的地区与解锁状态，同时查看最近 10 次评分时间线与 IP 风险评估。
 
-![节点解锁检测](docs/pic/proxies-unlock.webp)
+![节点解锁检测](docs/pic/router-proxies-unlock.webp)
 
 **连接 · 路由**：侧边栏将「路由」「连接」「日志」整合为「连接」工作区（连接与日志行同步展示终端、实际策略链和节点延时评分胶囊）。在「路由」页输入域名可对比左侧「规则路由」推算与右侧「真实路由」实测结果，并可一键进入「改分流」。
 「模拟终端」会在 LAN 网桥上临时挂一个带独立 MAC 的虚拟网口，像一台真实设备那样从入口进入路由器。ESXi 等虚拟化平台要把端口组安全策略的「混杂模式」设为接受，否则虚拟终端建不起来（面板会提示，不会悄悄退回内核诊断）。
 
-![连接与路由调试](docs/pic/rules-route-test.webp)
+![连接与路由调试](docs/pic/router-route-test.webp)
 
 **订阅管理**：支持「订阅」「登录」「节点」三种接入方式，一览各订阅的综合评分、节点健康预览、自动更新计划、套餐流量与到期时间；支持每条订阅独立配置「官网直连」「订阅链接直连」「节点直连」与按单条链接暂停；顶部「订阅分享」区域可展开或收起，支持二维码、复制、刷新和启停。
 
-![订阅管理](docs/pic/settings-subscriptions.webp)
+![订阅管理](docs/pic/router-settings-subscriptions.webp)
 
 **出站节点**：自动优选、手动选择、故障转移和负载均衡组可按需混排；动态组支持限定所属订阅，按逗号关键词进行 OR（命中任一）/ AND（全部命中）匹配及排除关键词。
 
 **节点评分与业务优选（路由器端）**：自动优选、故障转移（自动页签）和负载均衡可按组开启「节点评分」和「业务优选」，始终先排除故障及尚未确认恢复的节点。节点评分综合延时、抖动、可用率与下载带宽（权重可在后端拖拽自定义），带宽测试周期（支持小时与多日周期及每日启动时刻）和单次下载上限在后端统一设置，默认 2 小时、64 MB；同一实际节点跨订阅与分组共用测试记录，并显示预计每日流量。业务优选会参考同一目标的真实 TCP 连接表现执行可靠性逃生与性能优选。点击开关旁的问号查看当前模式的选择规则和例子。客户端不启用节点评分或下载测速；节点分流仍由路由器执行自身策略。
 
-![出站节点](docs/pic/settings-groups.webp)
+![出站节点](docs/pic/router-settings-groups.webp)
 
 **目标分流**：站点集支持域名、域名后缀、关键词、IP 段、规则集和规则集链接等匹配方式，并可从内置图标库、游戏厂商图标及 `igoutu` / `iconify` 在线检索配置图标（自动本地 SVG 缓存、深浅主题自适应并同步客户端）。站点集从上往下匹配，先命中的算数。**IP 只管 IP，域名只管域名**，前置自定义分流和站点集都一样：有域名的访问只看域名条件，一个都没命中就走兜底「其他」，按「其他」的出口走，不会再拿解析出来的 IP 去对任何 IP 段、geoip；IP 条件只管直接按 IP 发起、内核也认不出域名的连接。这样 DNS 和连接永远走同一边：兜底直连的域名问直连 DNS、连接也直连；想让某个站点走节点，把它的域名加进对应站点集或前置自定义分流。内置的私网直连、订阅和节点站点直连不算分流，对所有连接生效。
 
-![目标分流](docs/pic/settings-policies.webp)
+![目标分流](docs/pic/router-settings-policies.webp)
 
 **链式代理**：住宅 / 静态 IP 这类出口指定一个前置节点或节点组，编辑时支持链接与字段模式切换、自定义解析 DNS，可直接测速、看出口 IP 和归属；链式代理节点已纳入全站节点评分与后台持久化。
 
-![链式代理](docs/pic/settings-chain-proxy.webp)
+![链式代理](docs/pic/router-settings-chain-proxy.webp)
 
 **DNS 设置**：集中配置 DNS 接管模式（dnsmasq 转发 / 防火墙劫持 / 关闭）、FakeIP 开关与自定义 IPv4 网段、直连与代理上游 DNS（支持 UDP / TCP / DoT / DoH 及多行回退解析）、指定域名 DNS、DNS 重写与域名过滤。
 
-![DNS 设置](docs/pic/settings-dns.webp)
+![DNS 设置](docs/pic/router-settings-dns.webp)
 
 **后端设置**：集中管理 Open-Box 版本与自动更新、`sing-box` / `mihomo` 双内核预检切换、GeoSite / GeoIP 数据信息、内核服务控制、直连不进内核、屏蔽 QUIC、进内核前放行端口、Mihomo 额外 TLS 嗅探端口、IPv6、TUN 参数、带宽测试周期与评分权重、配置导入导出及诊断包导出。
 
-![后端设置](docs/pic/settings-backend.webp)
+![后端设置](docs/pic/router-settings-backend.webp)
 
 **手机上打开面板**：同一个面板，窄屏自动改成单列 / 两列布局，悬浮胶囊底部导航（概览 / 代理 / 连接 / 设置，手机上的 App 见[客户端](#客户端)）。
 
 <p>
-  <img src="docs/pic/mobile-overview.webp" alt="手机端概览" width="45%">
-  <img src="docs/pic/mobile-proxies.webp" alt="手机端代理" width="45%">
+  <img src="docs/pic/router-mobile-overview.webp" alt="手机端概览" width="45%">
+  <img src="docs/pic/router-mobile-proxies.webp" alt="手机端代理" width="45%">
 </p>
 
 ### 主要功能
