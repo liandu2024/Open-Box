@@ -133,6 +133,146 @@ openbox_pick_tmp_parent() {
 }
 # ---- openbox-tmp-parent:end ----
 
+# ---- openbox-clear-wan-rules:start ----
+# 这一段在 openwrt/initd/openbox、debian/bin/openbox-ctl、scripts/uninstall.sh、scripts/update.sh
+# 四份里逐字一致，由 panel/server/system/script-parity.test.mjs 守着同步。
+# 仅做无状态多 WAN 清理（按实际归属精准删除 Open-Box 受管策略路由：pref 801..863 且
+# fwmark 0x02000081..0x020000bf/0x020000ff lookup 5101..5163，以及 pref 899 且
+# fwmark 0x02000080/0x02000080 unreachable；不按优先级误删外部规则；清实际存在的
+# table 5101..5163、删 table inet openbox_wan、还原 /var/run/openbox-wan-sysctl.state
+# 中的 src_valid_mark 并删除状态文件）。
+openbox_clear_wan_rules() {
+  if command -v ip >/dev/null 2>&1; then
+    for _ob_fam in -4 -6; do
+      _ob_rules=$(ip "$_ob_fam" rule show 2>/dev/null || true)
+      _ob_del_specs=$(printf '%s\n' "$_ob_rules" | awk '
+        BEGIN { sc = 0; uc = 0 }
+        {
+          line = $0
+          sub(/^[ \t]+/, "", line)
+          colon = index(line, ":")
+          if (colon <= 1) next
+          pref_s = substr(line, 1, colon - 1)
+          if (pref_s !~ /^[0-9]+$/) next
+          pref = pref_s + 0
+          if (!((pref >= 801 && pref <= 863) || pref == 899)) next
+          body = substr(line, colon + 1)
+          sub(/^[ \t]+/, "", body)
+          sub(/[ \t]+$/, "", body)
+          n = split(body, tok, /[ \t]+/)
+          bad = 0; has_mark = 0; mark = -1; mask = -1; tbl = -1; act = ""
+          i = 1
+          while (i <= n) {
+            t = tolower(tok[i])
+            if (t == "from" || t == "to") {
+              if (i + 1 > n || tolower(tok[i + 1]) != "all") { bad = 1; break }
+              i += 2
+            } else if (t == "fwmark") {
+              if (has_mark || i + 1 > n) { bad = 1; break }
+              fm = tok[i + 1]
+              slash = index(fm, "/")
+              if (slash <= 1) { bad = 1; break }
+              for (p = 1; p <= 2; p++) {
+                hs = tolower(p == 1 ? substr(fm, 1, slash - 1) : substr(fm, slash + 1))
+                if (substr(hs, 1, 2) == "0x") hs = substr(hs, 3)
+                if (hs == "" || hs ~ /[^0-9a-f]/) { bad = 1; break }
+                hn = 0
+                for (j = 1; j <= length(hs); j++) {
+                  hn = hn * 16 + (index("0123456789abcdef", substr(hs, j, 1)) - 1)
+                }
+                if (p == 1) mark = hn
+                else mask = hn
+              }
+              if (bad) break
+              has_mark = 1
+              i += 2
+            } else if (t == "lookup" || t == "table") {
+              if (tbl != -1 || i + 1 > n || tok[i + 1] !~ /^[0-9]+$/) { bad = 1; break }
+              tbl = tok[i + 1] + 0
+              if (act == "") act = "table"
+              else if (act != "table") { bad = 1; break }
+              i += 2
+            } else if (t == "unreachable") {
+              if (act != "") { bad = 1; break }
+              act = "unreachable"
+              i += 1
+            } else {
+              bad = 1; break
+            }
+          }
+          if (bad || !has_mark) next
+          if (pref >= 801 && pref <= 863 && act == "table" && mark >= 33554561 && mark <= 33554623 && mask == 33554687 && tbl >= 5101 && tbl <= 5163) {
+            slot_out[++sc] = sprintf("%d 0x%08x/0x%08x lookup %d", pref, mark, mask, tbl)
+          } else if (pref == 899 && act == "unreachable" && tbl == -1 && mark == 33554560 && mask == 33554560) {
+            unreach_out[++uc] = sprintf("%d 0x%08x/0x%08x unreachable", pref, mark, mask)
+          }
+        }
+        END {
+          for (i = 1; i <= uc; i++) print unreach_out[i]
+          for (i = sc; i >= 1; i--) print slot_out[i]
+        }
+      ' 2>/dev/null || true)
+      if [ -n "$_ob_del_specs" ]; then
+        printf '%s\n' "$_ob_del_specs" | while IFS=' ' read -r _ob_pref _ob_fwmark _ob_act _ob_tbl; do
+          [ -n "$_ob_pref" ] && [ -n "$_ob_fwmark" ] && [ -n "$_ob_act" ] || continue
+          if [ "$_ob_act" = "unreachable" ]; then
+            ip "$_ob_fam" rule del pref "$_ob_pref" fwmark "$_ob_fwmark" unreachable >/dev/null 2>&1 || true
+          elif [ "$_ob_act" = "lookup" ] && [ -n "$_ob_tbl" ]; then
+            ip "$_ob_fam" rule del pref "$_ob_pref" fwmark "$_ob_fwmark" lookup "$_ob_tbl" >/dev/null 2>&1 || true
+          fi
+        done
+      fi
+      _ob_routes=$(ip "$_ob_fam" route show table all 2>/dev/null || true)
+      _ob_tables=$(printf '%s\n%s\n' "$_ob_del_specs" "$_ob_routes" | awk '{
+        for (i = 1; i < NF; i++) {
+          if (($i == "table" || $i == "lookup") && $(i + 1) ~ /^[0-9]+$/) {
+            t = $(i + 1) + 0
+            if (t >= 5101 && t <= 5163 && !seen[t]++) print t
+          }
+        }
+      }' 2>/dev/null || true)
+      if [ -n "$_ob_tables" ]; then
+        printf '%s\n' "$_ob_tables" | while IFS= read -r _ob_tbl; do
+          [ -n "$_ob_tbl" ] || continue
+          ip "$_ob_fam" route flush table "$_ob_tbl" >/dev/null 2>&1 || true
+        done
+      fi
+    done
+  fi
+  if command -v nft >/dev/null 2>&1; then
+    nft delete table inet openbox_wan >/dev/null 2>&1 || true
+  fi
+  _ob_sysctl_state="${OPENBOX_WAN_SYSCTL_STATE:-/var/run/openbox-wan-sysctl.state}"
+  if [ -f "$_ob_sysctl_state" ] && [ ! -L "$_ob_sysctl_state" ]; then
+    _ob_proc_root="${OPENBOX_PROC_SYS_NET_IPV4_CONF:-/proc/sys/net/ipv4/conf}"
+    while IFS= read -r _ob_line || [ -n "$_ob_line" ]; do
+      case "$_ob_line" in
+        *=0|*=1) ;;
+        *) continue ;;
+      esac
+      _ob_iface="${_ob_line%=*}"
+      _ob_val="${_ob_line##*=}"
+      case "$_ob_iface" in
+        ''|.|..|*[!A-Za-z0-9_.@-]*) continue ;;
+      esac
+      [ "${#_ob_iface}" -le 15 ] || continue
+      if [ -w "${_ob_proc_root}/${_ob_iface}/src_valid_mark" ]; then
+        printf '%s\n' "$_ob_val" > "${_ob_proc_root}/${_ob_iface}/src_valid_mark" 2>/dev/null || true
+      elif command -v sysctl >/dev/null 2>&1; then
+        case "$_ob_iface" in
+          *.*) sysctl -q -w "net/ipv4/conf/${_ob_iface}/src_valid_mark=${_ob_val}" >/dev/null 2>&1 || true ;;
+          *) sysctl -q -w "net.ipv4.conf.${_ob_iface}.src_valid_mark=${_ob_val}" >/dev/null 2>&1 || true ;;
+        esac
+      fi
+    done < "$_ob_sysctl_state"
+  fi
+  if [ -e "$_ob_sysctl_state" ] || [ -L "$_ob_sysctl_state" ]; then
+    rm -f "$_ob_sysctl_state" 2>/dev/null || true
+  fi
+  return 0
+}
+# ---- openbox-clear-wan-rules:end ----
+
 drain_stdin() {
   [ -t 0 ] && return 0
   # 必须有时间上限:stdin 是一个"开着但永远不来数据也不关"的管道时(从别的脚本里调、
@@ -319,6 +459,7 @@ info "移除防火墙规则..."
 write_status firewall ""
 # A stopped core keeps only its TUN DNS egress guard for stale DNAT sessions.
 # Complete uninstall removes the remaining owned table as well.
+openbox_clear_wan_rules
 if command -v nft >/dev/null 2>&1; then
   nft delete table inet openbox >/dev/null 2>&1 || true
   nft delete table inet openbox_dns_transition >/dev/null 2>&1 || true
