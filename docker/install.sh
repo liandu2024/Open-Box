@@ -62,7 +62,7 @@ if [ "$CHANNEL" = "auto" ] && [ -n "${OPENBOX_ADOPTED_SOURCE:-}" ]; then
  done
 fi
 [ "$(uname -s)" = Linux ] || die '请在 Linux Docker 宿主机上执行。'
-for command in docker ip awk; do command -v "$command" >/dev/null 2>&1 || die "缺少 $command。"; done
+for command in docker ip awk; do command -v "$command" >/dev/null 2>&1 || die "缺少 ${command}。"; done
 [ "$(docker info --format '{{.OSType}}')" = linux ] || die '需要 Linux Docker Engine。'
 case "$(docker info --format '{{.Architecture}}')" in x86_64|amd64) ARCH=x64; DOCKER_ARCH=amd64;; aarch64|arm64) ARCH=arm64; DOCKER_ARCH=arm64;; *) die '仅支持 x64/arm64。';; esac
 case "$DIR" in /*) ;; *) die '--dir 必须是绝对路径。';; esac
@@ -108,14 +108,21 @@ old_exists=0 old_running=false old_name= old_network= old_ip= old_disconnected=0
 cleanup() {
  code=$?
  trap - EXIT HUP INT TERM
- if [ "$complete" = 0 ] && [ -n "$old_name" ]; then
+ if [ "$complete" = 0 ]; then
+  rm -f "$CONFIG.tmp" 2>/dev/null || true
+  removed_new=0
   if [ "$new_created" = 1 ] && [ "$(docker inspect --format '{{index .Config.Labels "com.openbox.install-dir"}}' "$NAME" 2>/dev/null || true)" = "$DIR" ]; then
    docker rm -f "$NAME" >/dev/null 2>&1 || true
+   removed_new=1
   fi
-  if [ "$old_disconnected" = 1 ]; then docker network connect --ip "$old_ip" "$old_network" "$old_name" || true; fi
-  docker rename "$old_name" "$NAME" || true
-  [ "$old_running" != true ] || docker start "$NAME" >/dev/null || true
-  printf '新容器未完成启动，已尝试恢复原容器；配置与数据卷保留。\n' >&2
+  if [ -n "$old_name" ]; then
+   if [ "$old_disconnected" = 1 ]; then docker network connect --ip "$old_ip" "$old_network" "$old_name" || true; fi
+   docker rename "$old_name" "$NAME" || true
+   [ "$old_running" != true ] || docker start "$NAME" >/dev/null || true
+   printf '新容器未完成启动，已尝试恢复原容器；配置与数据卷保留。\n' >&2
+  elif [ "$removed_new" = 1 ]; then
+   printf '新容器未完成启动，已清理失败容器；配置与数据卷保留。\n' >&2
+  fi
  fi
  [ -z "$TEMP" ] || rm -rf "$TEMP"
  [ "$locked" = 0 ] || rmdir "$DIR/.install.lock" 2>/dev/null || true
@@ -323,7 +330,7 @@ while [ "$count" -lt 30 ]; do
  if docker exec "$NAME" curl -fsS --max-time 2 "http://127.0.0.1:$PANEL_PORT/api/health" >/dev/null 2>&1; then ready=1; break; fi
  count=$((count+1)); sleep 1
 done
-[ "$ready" = 1 ] || die "启动失败，请查看 docker logs $NAME。"
+[ "$ready" = 1 ] || die "启动失败，请查看 docker logs ${NAME}。"
 umask 077
 printf '%s\n' "NAME=$NAME" "NETWORK=$NETWORK" "DRIVER=$DRIVER" "INTERFACE=$INTERFACE" "SUBNET=$SUBNET" "GATEWAY=$GATEWAY" "LAN_IP=$LAN_IP" "PANEL_PORT=$PANEL_PORT" "IMAGE=$IMAGE" > "$CONFIG.tmp"
 mv "$CONFIG.tmp" "$CONFIG"
