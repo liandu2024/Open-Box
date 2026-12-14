@@ -2010,14 +2010,89 @@ detect_platform() {
     CORE_SVC=/etc/init.d/openbox
     PANEL_SVC=/etc/init.d/openbox-panel
     CLI_LINK=/usr/bin/open-box
+    INITD_DIR="${OPENBOX_INITD_DIR:-/etc/init.d}"
+    INITD_SUFFIX=""
   elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     PLATFORM="systemd"
     CORE_SVC="$INSTALL_ROOT/debian/bin/openbox-ctl"
     PANEL_SVC="$INSTALL_ROOT/debian/bin/openbox-panel-ctl"
     CLI_LINK=/usr/local/bin/open-box
+    INITD_DIR="${OPENBOX_INITD_DIR:-/etc/systemd/system}"
+    INITD_SUFFIX=".service"
   else
     die "未检测到 OpenWrt(缺少 /etc/openwrt_release),也不是 systemd 系统。Open-Box 支持 OpenWrt 路由器和 Debian / Ubuntu(systemd)。"
   fi
+}
+
+# 持久化升级事务恢复（防止换组件途中强杀/断电后重试误删唯一 .old 或命中同版本分支提前退出）
+UPGRADE_TX="$INSTALL_ROOT/.update-tx"
+write_upgrade_tx_state() {
+  mkdir -p "$UPGRADE_TX" || return 1
+  printf '%s\n' "$1" > "$UPGRADE_TX/state.tmp" && mv "$UPGRADE_TX/state.tmp" "$UPGRADE_TX/state"
+}
+recover_interrupted_upgrade() {
+  _tx_comps="${UPDATE_COMPONENTS:-node panel bin openwrt debian}"
+  _need_recover=0
+  if [ -f "$UPGRADE_TX/state" ]; then
+    _need_recover=1
+    if [ -r "$UPGRADE_TX/components" ]; then
+      _saved_comps=$(cat "$UPGRADE_TX/components" 2>/dev/null || true)
+      [ -n "$_saved_comps" ] && _tx_comps="$_saved_comps"
+    fi
+  else
+    for _rc in $_tx_comps; do
+      if [ -e "$INSTALL_ROOT/$_rc.old" ] && [ ! -e "$INSTALL_ROOT/$_rc" ]; then
+        _need_recover=1
+        break
+      fi
+    done
+  fi
+  [ "$_need_recover" = "1" ] || return 0
+
+  _tx_state=$(cat "$UPGRADE_TX/state" 2>/dev/null || echo "orphan-old")
+  warn "检测到上次升级在阶段 ${_tx_state} 意外中断，先恢复旧版本组件再继续..."
+  _rec_failed=""
+  _tx_new_only=""
+  [ -r "$UPGRADE_TX/new_only" ] && _tx_new_only=$(tr '\n' ' ' < "$UPGRADE_TX/new_only" 2>/dev/null || true)
+
+  for _rc in $_tx_comps; do
+    if [ -e "$INSTALL_ROOT/$_rc.old" ]; then
+      if [ -e "$INSTALL_ROOT/$_rc" ]; then
+        safe_rm_rf "$INSTALL_ROOT/$_rc" || { _rec_failed="$_rec_failed $_rc"; continue; }
+      fi
+      mv "$INSTALL_ROOT/$_rc.old" "$INSTALL_ROOT/$_rc" || _rec_failed="$_rec_failed $_rc"
+    elif [ -f "$UPGRADE_TX/state" ]; then
+      # 仅清理升级前原本不存在的纯新增组件(new_only)，绝不删除原本有 .old 备份且可能刚恢复完成的旧组件
+      case " $_tx_new_only " in
+        *" $_rc "*)
+          [ -e "$INSTALL_ROOT/$_rc" ] && { safe_rm_rf "$INSTALL_ROOT/$_rc" || _rec_failed="$_rec_failed $_rc"; }
+          ;;
+      esac
+    fi
+  done
+
+  if [ -d "$UPGRADE_TX/initd-backup" ]; then
+    for _rb in openbox openbox-panel; do
+      if [ -e "$UPGRADE_TX/initd-backup/$_rb" ]; then
+        cp "$UPGRADE_TX/initd-backup/$_rb" "$INITD_DIR/$_rb$INITD_SUFFIX" || _rec_failed="$_rec_failed initd:$_rb"
+      fi
+    done
+    [ -n "$INITD_SUFFIX" ] && systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ -e "$UPGRADE_TX/initd-backup/meta.json" ]; then
+      cp "$UPGRADE_TX/initd-backup/meta.json" "$INSTALL_ROOT/meta.json" || _rec_failed="$_rec_failed meta.json"
+    fi
+    for _rb in update.sh uninstall.sh; do
+      if [ -e "$UPGRADE_TX/initd-backup/$_rb" ]; then
+        cp -p "$UPGRADE_TX/initd-backup/$_rb" "$INSTALL_ROOT/$_rb" || _rec_failed="$_rec_failed $_rb"
+      fi
+    done
+  fi
+
+  if [ -n "$_rec_failed" ]; then
+    die "恢复上次中断的升级失败(未恢复:$_rec_failed)，已保留现场与 .old 备份，未继续替换。请手工检查 $INSTALL_ROOT 后重试。"
+  fi
+  [ -d "$UPGRADE_TX" ] && safe_rm_rf "$UPGRADE_TX"
+  info "已将上次中断的升级完整恢复到升级前状态，继续检查升级..."
 }
 
 check_installed() {
@@ -2299,6 +2374,7 @@ ENV_REPORT_ON=1
 info "预检..."
 check_root
 detect_platform
+recover_interrupted_upgrade
 check_installed
 map_arch
 cleanup_stale_stage_dirs
@@ -2979,31 +3055,40 @@ fi
 SWAPPED_NEW=""
 rollback_components() {
   _rb_failed=""
+  _rb_backup_dir="$STAGE_DIR/initd-backup"
+  [ -d "$UPGRADE_TX/initd-backup" ] && _rb_backup_dir="$UPGRADE_TX/initd-backup"
   for _rb in $COMPONENTS; do
     # 新的可能已经挪进来、也可能挪到一半:只要它是这次挪进来的,先清掉
     case " $SWAPPED_NEW " in
       *" $_rb "*) [ -e "$INSTALL_ROOT/$_rb" ] && safe_rm_rf "$INSTALL_ROOT/$_rb" ;;
     esac
     if [ -e "$INSTALL_ROOT/$_rb.old" ]; then
+      if [ -e "$INSTALL_ROOT/$_rb" ]; then
+        safe_rm_rf "$INSTALL_ROOT/$_rb" || { _rb_failed="$_rb_failed $_rb"; continue; }
+      fi
       mv "$INSTALL_ROOT/$_rb.old" "$INSTALL_ROOT/$_rb" || _rb_failed="$_rb_failed $_rb"
     fi
   done
   # init 脚本铺到一半失败的话,已经铺进去的也要换回旧的;meta.json 同理
   for _rb in openbox openbox-panel; do
-    if [ -e "$STAGE_DIR/initd-backup/$_rb" ]; then
-      cp "$STAGE_DIR/initd-backup/$_rb" "$INITD_DIR/$_rb$INITD_SUFFIX" || _rb_failed="$_rb_failed initd:$_rb"
+    if [ -e "$_rb_backup_dir/$_rb" ]; then
+      cp "$_rb_backup_dir/$_rb" "$INITD_DIR/$_rb$INITD_SUFFIX" || _rb_failed="$_rb_failed initd:$_rb"
     fi
   done
   [ -n "$INITD_SUFFIX" ] && systemctl daemon-reload >/dev/null 2>&1
-  if [ -e "$STAGE_DIR/initd-backup/meta.json" ]; then
-    cp "$STAGE_DIR/initd-backup/meta.json" "$INSTALL_ROOT/meta.json" || _rb_failed="$_rb_failed meta.json"
+  if [ -e "$_rb_backup_dir/meta.json" ]; then
+    cp "$_rb_backup_dir/meta.json" "$INSTALL_ROOT/meta.json" || _rb_failed="$_rb_failed meta.json"
   fi
   for _rb in update.sh uninstall.sh; do
-    if [ -e "$STAGE_DIR/initd-backup/$_rb" ]; then
-      cp -p "$STAGE_DIR/initd-backup/$_rb" "$INSTALL_ROOT/$_rb" || _rb_failed="$_rb_failed $_rb"
+    if [ -e "$_rb_backup_dir/$_rb" ]; then
+      cp -p "$_rb_backup_dir/$_rb" "$INSTALL_ROOT/$_rb" || _rb_failed="$_rb_failed $_rb"
     fi
   done
-  [ -z "$_rb_failed" ]
+  if [ -z "$_rb_failed" ]; then
+    [ -d "$UPGRADE_TX" ] && safe_rm_rf "$UPGRADE_TX"
+    return 0
+  fi
+  return 1
 }
 
 # 升级前内核在跑 → 按(当时装着的)版本重新生成配置并启动,走面板同款流水线(panel/server/cli/
@@ -3096,17 +3181,47 @@ swap_failed() {
   fi
   die "$1 回退时也失败了(没能挪回:$_rb_failed),安装现处于不一致状态:请检查 $INSTALL_ROOT 下各组件与对应的 .old 目录,必要时手工把 .old 挪回原名,或重新运行 update.sh。"
 }
+# 先清理上次提交后遗留的旧 .old 目录，再创建本次升级事务目录，避免在 backing_up 前断电被误恢复成更早版本
 for comp in $COMPONENTS; do
-  [ -e "$INSTALL_ROOT/$comp.old" ] && safe_rm_rf "$INSTALL_ROOT/$comp.old"
+  if [ -e "$INSTALL_ROOT/$comp.old" ]; then
+    if [ ! -e "$INSTALL_ROOT/$comp" ]; then
+      mv "$INSTALL_ROOT/$comp.old" "$INSTALL_ROOT/$comp" || die "恢复遗留的 ${comp}.old 失败。"
+    else
+      safe_rm_rf "$INSTALL_ROOT/$comp.old" || die "清理遗留的 ${comp}.old 失败。"
+    fi
+  fi
 done
+# 持久化升级事务目录（位于 $INSTALL_ROOT/.update-tx，断电/SIGKILL 后重启由 recover_interrupted_upgrade 读回）
+safe_rm_rf "$UPGRADE_TX"
+mkdir -p "$UPGRADE_TX/initd-backup" || swap_failed "无法创建升级事务目录。"
+printf '%s\n' "$COMPONENTS" > "$UPGRADE_TX/components" || swap_failed "无法记录升级组件清单。"
+printf '%s\n' "${OLD_VERSION:-}" > "$UPGRADE_TX/old_version" || swap_failed "无法记录旧版本号。"
+: > "$UPGRADE_TX/swapped" || swap_failed "无法初始化升级组件日志。"
+: > "$UPGRADE_TX/new_only" || swap_failed "无法初始化新增组件日志。"
+[ -e "$INSTALL_ROOT/meta.json" ] && { cp "$INSTALL_ROOT/meta.json" "$UPGRADE_TX/initd-backup/meta.json" || swap_failed "无法持久化备份 meta.json。"; }
+for _script in update.sh uninstall.sh; do
+  [ -e "$INSTALL_ROOT/$_script" ] && { cp -p "$INSTALL_ROOT/$_script" "$UPGRADE_TX/initd-backup/$_script" || swap_failed "无法持久化备份 ${_script}。"; }
+done
+for _initd in openbox openbox-panel; do
+  if [ -e "$INITD_DIR/$_initd$INITD_SUFFIX" ]; then
+    cp "$INITD_DIR/$_initd$INITD_SUFFIX" "$UPGRADE_TX/initd-backup/$_initd" || swap_failed "无法持久化备份 $INITD_DIR/$_initd${INITD_SUFFIX}。"
+  fi
+done
+write_upgrade_tx_state "backing_up" || swap_failed "无法写入升级事务阶段。"
+
 for comp in $COMPONENTS; do
   if [ -e "$INSTALL_ROOT/$comp" ]; then
     mv "$INSTALL_ROOT/$comp" "$INSTALL_ROOT/$comp.old" || swap_failed "无法备份旧的 ${comp}。"
   fi
 done
+write_upgrade_tx_state "swapping" || swap_failed "无法更新升级事务阶段。"
 for comp in $COMPONENTS; do
   if [ -e "$STAGE_DIR/$comp" ]; then
     SWAPPED_NEW="$SWAPPED_NEW $comp"
+    printf '%s\n' "$comp" >> "$UPGRADE_TX/swapped" || swap_failed "无法记录已替换组件 ${comp}。"
+    if [ ! -e "$INSTALL_ROOT/$comp.old" ]; then
+      printf '%s\n' "$comp" >> "$UPGRADE_TX/new_only" || swap_failed "无法记录新增组件 ${comp}。"
+    fi
     mv "$STAGE_DIR/$comp" "$INSTALL_ROOT/$comp" || swap_failed "替换 $comp 失败(可能是磁盘空间不足)。"
   fi
 done
@@ -3158,6 +3273,7 @@ else
   chmod +x "$INITD_DIR/openbox" "$INITD_DIR/openbox-panel"
 fi
 # 旧版本(.old)先留着:新版本的面板真的起来了才删(见下方),起不来还能整体回退
+write_upgrade_tx_state "verifying" || true
 # ---- swap:end ----
 
 if [ "$PLATFORM" = "openwrt" ]; then
@@ -3225,11 +3341,11 @@ fi
 "$PANEL_SVC" start || warn "面板启动命令返回了非零状态,请稍后访问面板地址确认;如不可用${RETRY_HINT}。"
 PANEL_STARTED=1
 
-# ---------- 面板起来了才删旧版本;起不来就整体回退 ----------
+# ---------- 面板起来且配置可读后才删旧版本;起不来就整体回退 ----------
 # 慢的路由器上 Node 起来要十几二十秒,第一次启动还要迁移数据:给足 90 秒
 info "等待新版本的面板应答..."
-if ! panel_healthy "${OPENBOX_UPDATE_HEALTH_WAIT:-90}"; then
-  warn "新版本 $NEW_VERSION 的面板启动后一直没有应答,整体回退到 ${OLD_VERSION:-升级前的版本}..."
+if ! panel_healthy "${OPENBOX_UPDATE_HEALTH_WAIT:-90}" || [ ! -s "$INSTALL_ROOT/meta.json" ] || ! grep -q '"version"' "$INSTALL_ROOT/meta.json" 2>/dev/null || { [ -e "$INSTALL_ROOT/data/openbox.sqlite" ] && [ ! -s "$INSTALL_ROOT/data/openbox.sqlite" ]; }; then
+  warn "新版本 $NEW_VERSION 的面板启动后一直没有应答或配置不可读,整体回退到 ${OLD_VERSION:-升级前的版本}..."
   write_status committing "" "" "新版本的面板没有起来,正在回退到 ${OLD_VERSION:-升级前的版本}"
   "$PANEL_SVC" stop >/dev/null 2>&1 || true
   openbox_clear_wan_rules
@@ -3241,6 +3357,8 @@ if ! panel_healthy "${OPENBOX_UPDATE_HEALTH_WAIT:-90}"; then
   "$PANEL_SVC" start >/dev/null 2>&1 || true
   die "新版本 $NEW_VERSION 的面板起不来,回退时也失败了(没能挪回:$_rb_failed),安装现处于不一致状态:请检查 $INSTALL_ROOT 下各组件与对应的 .old 目录,必要时手工把 .old 挪回原名,或重新运行安装脚本。"
 fi
+# 先删事务目录作为提交点，再删 .old：即使此时断电也不会触发 recover_interrupted_upgrade 误删新版本
+[ -d "$UPGRADE_TX" ] && safe_rm_rf "$UPGRADE_TX"
 for comp in $COMPONENTS; do
   [ -e "$INSTALL_ROOT/$comp.old" ] && safe_rm_rf "$INSTALL_ROOT/$comp.old"
 done
