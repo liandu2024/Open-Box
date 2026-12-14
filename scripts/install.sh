@@ -8,6 +8,7 @@
 #   sh install.sh --mirror         # 内置镜像优先,全部失败后回退直连
 #   sh install.sh --mirror <前缀>   # 严格仅使用指定镜像前缀(不回退真实 GitHub 或内置镜像),
 #                                   # 例如 --mirror ghproxy.example.com
+#   sh install.sh --file <安装包>   # 离线安装本地完整安装包(.tar.gz;同目录存在 .sha256 时自动校验)
 #
 # 设计要点(修改本脚本时不要丢掉):
 # - 校验通过前绝不触碰 /opt/open-box 安装目录:下载与 SHA256 校验都发生在临时目录,任何一步失败都
@@ -40,7 +41,9 @@ MIN_FREE_KB=$((256 * 1024))
 MIN_MEM_KB=210000
 
 CHANNEL="auto"
+CHANNEL_SET=0
 MIRROR_PREFIX=""
+LOCAL_PACKAGE=""
 ADOPTED_SOURCE=""
 BUILTIN_MIRRORS="
 https://ghfast.top
@@ -199,13 +202,14 @@ die() {
 
 usage() {
   cat <<'EOF'
-用法: sh install.sh [--direct | --mirror [前缀]] [--port 端口]
+用法: sh install.sh [--direct | --mirror [前缀] | --file <本地包.tar.gz>] [--port 端口]
 
   (默认)            全自动模式:优先 GitHub 直连,不通或过慢自动轮询内置镜像
   --direct          强制仅直连 GitHub 下载,不回退镜像
   --mirror          内置镜像优先(依次尝试 ghfast.top / gh-proxy.com / gh.llkk.cc),失败回退直连
   --mirror <前缀>   严格仅使用指定镜像前缀,例如:
                      --mirror ghproxy.example.com
+  --file <路径>     使用本地完整安装包(.tar.gz)离线安装(跳过联网下载;若存在同名 .sha256 自动校验)
   --port <端口>     指定面板端口(默认 3036)
   -h, --help        显示本帮助
 EOF
@@ -296,14 +300,18 @@ PANEL_PORT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --direct)
+      [ -z "$LOCAL_PACKAGE" ] || die "--direct 不能与 --file 同时使用"
       [ "$CHANNEL" = "auto" ] || [ "$CHANNEL" = "direct" ] || die "--direct 不能与 --mirror 同时使用"
       CHANNEL="direct"
+      CHANNEL_SET=1
       MIRROR_PREFIX=""
       shift
       ;;
     --mirror)
+      [ -z "$LOCAL_PACKAGE" ] || die "--mirror 不能与 --file 同时使用"
       [ "$CHANNEL" != "direct" ] || die "--mirror 不能与 --direct 同时使用"
       CHANNEL="mirror"
+      CHANNEL_SET=1
       shift
       # 值可选:紧跟的下一个参数若不是以 -- 开头,当作镜像前缀消费掉;否则
       # (包括没有下一个参数,或下一个参数是另一个 -- 开头的选项)保持
@@ -322,6 +330,14 @@ while [ $# -gt 0 ]; do
         esac
       fi
       ;;
+    --file)
+      [ "$CHANNEL_SET" = "0" ] || die "--file 不能与 --direct 或 --mirror 同时使用"
+      shift
+      [ $# -ge 1 ] || die "--file 后面要跟本地安装包路径"
+      [ -n "$1" ] || die "--file 的路径不能为空"
+      LOCAL_PACKAGE="$1"
+      shift
+      ;;
     --port)
       shift
       [ $# -ge 1 ] || die "--port 后面要跟端口号"
@@ -338,6 +354,20 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+if [ -n "$LOCAL_PACKAGE" ]; then
+  [ -f "$LOCAL_PACKAGE" ] && [ -r "$LOCAL_PACKAGE" ] || die "找不到可读的本地安装包:${LOCAL_PACKAGE}"
+  _lp_dir=$(CDPATH= cd -- "$(dirname -- "$LOCAL_PACKAGE")" 2>/dev/null && pwd -P) || die "无法访问本地安装包所在目录:${LOCAL_PACKAGE}"
+  LOCAL_PACKAGE="${_lp_dir%/}/$(basename -- "$LOCAL_PACKAGE")"
+  _ir_phys="$INSTALL_ROOT"
+  if [ -d "$INSTALL_ROOT" ]; then
+    _ir_phys=$(CDPATH= cd -- "$INSTALL_ROOT" 2>/dev/null && pwd -P) || _ir_phys="$INSTALL_ROOT"
+  fi
+  case "$LOCAL_PACKAGE" in
+    "${_ir_phys%/}"/*) die "本地安装包不能放在安装目录(${INSTALL_ROOT})内部，避免清理残留或解包时被误删；请移到 /opt 或 /tmp 后重试。" ;;
+  esac
+  OPENBOX_OFFLINE_DEPS=1
+fi
 
 # ---------- 预检 ----------
 check_root() {
@@ -608,6 +638,18 @@ ensure_dependencies() {
   if command -v opkg >/dev/null 2>&1; then _dep_pm=opkg; _dep_verb="opkg install"
   elif command -v apk >/dev/null 2>&1; then _dep_pm=apk; _dep_verb="apk add"
   elif command -v apt-get >/dev/null 2>&1; then _dep_pm=apt-get; _dep_verb="apt-get install -y --no-install-recommends"; export DEBIAN_FRONTEND=noninteractive
+  fi
+  if [ "${OPENBOX_OFFLINE_DEPS:-0}" = "1" ]; then
+    warn "离线安装模式跳过在线补齐依赖，当前缺少系统依赖:${_dep_missing# }。"
+    for _d in $_dep_missing; do
+      _dep_pkg=$(dep_pkg "$_d")
+      if [ -z "$_dep_pkg" ]; then
+        warn "仍缺 ${_d}:$(dep_effect "$_d")。这个内核模块应随系统内核自带，请检查内核配置(modprobe ${_d#kmod-} 的报错)。"
+      else
+        warn "仍缺 ${_d}:$(dep_effect "$_d")。联网后可按需执行:${_dep_pm:-opkg} update && ${_dep_verb:-opkg install} ${_dep_pkg}"
+      fi
+    done
+    return 0
   fi
   if [ -z "$_dep_pm" ]; then
     warn "缺少系统依赖:${_dep_missing# };没找到 opkg / apk / apt-get,请自行安装。"
@@ -945,7 +987,9 @@ openbox_short_source_label() {
 # ---- openbox-download-sources:end ----
 
 openbox_init_adopted_source
-detect_downloader
+if [ -z "$LOCAL_PACKAGE" ]; then
+  detect_downloader
+fi
 
 # ---------- 资产地址 ----------
 # ---- openbox-router-release:start ----
@@ -1379,6 +1423,20 @@ probe_mirror_prefix() {
   return 0
 }
 
+_DW_ACTIVE_PID=""
+cleanup_install_dl() {
+  trap '' INT TERM
+  cleanup_partial_install
+  if [ -n "${_DW_ACTIVE_PID:-}" ]; then
+    openbox_kill_pid "$_DW_ACTIVE_PID" 2>/dev/null || true
+    _DW_ACTIVE_PID=""
+  fi
+  if [ -n "${TMP_DL:-}" ]; then
+    safe_rm_rf "$TMP_DL"
+    TMP_DL=""
+  fi
+}
+
 _download_watched_once() {
   _dw_url="$1"
   _dw_out="$2"
@@ -1390,6 +1448,7 @@ _download_watched_once() {
     wget) env http_proxy="$_dw_px" https_proxy="$_dw_px" HTTP_PROXY="$_dw_px" HTTPS_PROXY="$_dw_px" all_proxy="" ALL_PROXY="" no_proxy="$_dw_np" wget -q -T 20 -O "$_dw_out" "$_dw_url" & ;;
   esac
   _dw_pid=$!
+  _DW_ACTIVE_PID="$_dw_pid"
   _dw_elapsed=0
   _dw_low=0
   _dw_b1=0
@@ -1411,9 +1470,19 @@ _download_watched_once() {
     _dw_b3=$_dw_b2
     _dw_b2=$_dw_b1
     _dw_b1=$_dw_bytes
+    if [ $((_dw_elapsed % 5)) -eq 0 ]; then
+      if [ "$_dw_bytes" -gt 0 ]; then
+        _dw_mb_x10=$(( (_dw_bytes * 10) / 1048576 ))
+        _dw_kbps=$(( _dw_speed / 1024 ))
+        info "下载中: 已接收 $((_dw_mb_x10 / 10)).$((_dw_mb_x10 % 10)) MB (约 ${_dw_kbps} KB/s，请勿按 Ctrl+C)..."
+      else
+        info "正在等待下载响应(${_dw_elapsed}s)..."
+      fi
+    fi
     if [ "$_dw_bytes" -eq 0 ] && [ "$_dw_elapsed" -ge "$OPENBOX_DL_CONNECT_SECS" ]; then
       DL_FAIL_REASON="首字节停滞超过${OPENBOX_DL_CONNECT_SECS}s"
       openbox_kill_pid "$_dw_pid"
+      _DW_ACTIVE_PID=""
       rm -f "$_dw_out"
       return 1
     fi
@@ -1426,6 +1495,7 @@ _download_watched_once() {
       if [ "$_dw_low" -ge "$OPENBOX_DL_LOW_SECS" ]; then
         DL_FAIL_REASON="持续低速(<$((OPENBOX_DL_MIN_SPEED / 1024))KB/s达${OPENBOX_DL_LOW_SECS}s)"
         openbox_kill_pid "$_dw_pid"
+        _DW_ACTIVE_PID=""
         rm -f "$_dw_out"
         return 1
       fi
@@ -1433,6 +1503,7 @@ _download_watched_once() {
   done
   _dw_rc=0
   wait "$_dw_pid" || _dw_rc=$?
+  _DW_ACTIVE_PID=""
   if [ "$_dw_rc" -ne 0 ]; then
     rm -f "$_dw_out"
     DL_FAIL_REASON="下载失败(rc=${_dw_rc})"
@@ -1500,52 +1571,90 @@ download_asset() {
   return 1
 }
 
-# ---------- 下载到临时目录(此时仍未触碰安装目录) ----------
+# ---------- 下载或校验本地包(此时仍未触碰安装目录) ----------
 # 目录放在安装根目录的同一持久化分区，避免把 106MB 压缩包塞进 /tmp tmpfs。
 ensure_tmp_parent
 TMP_DL=$(make_tmp_dir "$TMP_PARENT/.open-box-install") || die "无法在 $TMP_PARENT 下创建临时目录。"
-trap 'safe_rm_rf "$TMP_DL"' EXIT INT TERM
+trap cleanup_install_dl EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-resolve_latest_tag_now
-set_asset_urls
-
-# releases/latest/download/<资产> 是会动的指针:正文与 .sha256 是两次请求,中间只要
-# 发布了新版本,就会拿到"旧正文 + 新校验和",校验失败但两个文件其实都没坏。
-_dl_round=0
-while :; do
-  _dl_round=$((_dl_round + 1))
-  fetch_to_file_trusted "$SHA_URL" "$TMP_DL/$ASSET.sha256.pre" sha || die "下载校验文件失败:$SHA_URL"
-  _expected_sha=$(awk 'NR==1{print $1}' "$TMP_DL/$ASSET.sha256.pre" 2>/dev/null | tr 'A-F' 'a-f')
-  info "下载发布包:$ASSET"
-  download_asset "$ASSET_URL" "$TMP_DL/$ASSET" "$_expected_sha" || die "下载安装包失败(已尝试所有可用来源):$ASSET_URL"
-  fetch_to_file_trusted "$SHA_URL" "$TMP_DL/$ASSET.sha256" sha || die "下载校验文件失败:$SHA_URL"
-  cmp -s "$TMP_DL/$ASSET.sha256.pre" "$TMP_DL/$ASSET.sha256" && break
-  [ "$_dl_round" -ge 3 ] && die "连续三次在下载过程中赶上新版本发布,已放弃安装,系统未做任何改动。稍后重试即可。"
-  info "下载期间发布了更新的版本,重新下载最新的安装包..."
-done
-
-# ---------- 校验(通过之前绝不允许写 /opt) ----------
-if command -v sha256sum >/dev/null 2>&1; then
-  SHA_TOOL="sha256sum"
-  SHA_ARGS="-c"
-elif command -v shasum >/dev/null 2>&1; then
-  SHA_TOOL="shasum"
-  SHA_ARGS="-a 256 -c"
+PACKAGE_PATH=""
+if [ -n "$LOCAL_PACKAGE" ]; then
+  info "使用本地安装包:${LOCAL_PACKAGE}"
+  if [ -f "${LOCAL_PACKAGE}.sha256" ]; then
+    info "校验本地 SHA256..."
+    valid_sha_file "${LOCAL_PACKAGE}.sha256" || die "本地校验文件格式无效:${LOCAL_PACKAGE}.sha256"
+    _local_want=$(awk 'NR==1{print $1}' "${LOCAL_PACKAGE}.sha256" 2>/dev/null | tr 'A-F' 'a-f')
+    _local_have=$(openbox_sha256 "$LOCAL_PACKAGE") || die "系统缺少 sha256sum/shasum，无法校验本地安装包完整性。"
+    if [ "$_local_have" != "$_local_want" ]; then
+      die "本地安装包校验失败(SHA256 不匹配)，已放弃安装，系统未做任何改动。"
+    fi
+    info "SHA256 校验通过。"
+  fi
+  if command -v gzip >/dev/null 2>&1 && ! gzip -t "$LOCAL_PACKAGE" >/dev/null 2>&1; then
+    die "本地安装包不是有效的 .tar.gz 压缩包(文件可能损坏或不完整):${LOCAL_PACKAGE}"
+  fi
+  _local_meta=""
+  if tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ]; then
+    _local_meta="$TMP_DL/meta.json"
+  elif tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" ./meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ]; then
+    _local_meta="$TMP_DL/meta.json"
+  elif command -v busybox >/dev/null 2>&1 && busybox tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ]; then
+    _local_meta="$TMP_DL/meta.json"
+  elif command -v busybox >/dev/null 2>&1 && busybox tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" ./meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ]; then
+    _local_meta="$TMP_DL/meta.json"
+  fi
+  [ -n "$_local_meta" ] || die "本地安装包缺少 meta.json，不是有效的 Open-Box 路由器安装包:${LOCAL_PACKAGE}"
+  _pkg_arch=$(sed -n 's/.*"arch" *: *"\([^"]*\)".*/\1/p' "$_local_meta" 2>/dev/null | head -n 1)
+  [ -n "$_pkg_arch" ] || die "无法从本地安装包的 meta.json 读取目标架构:${LOCAL_PACKAGE}"
+  if [ "$_pkg_arch" != "$ARCH" ]; then
+    die "本地安装包架构不匹配:包内为 ${_pkg_arch}，当前设备为 ${ARCH}(${RAW_ARCH})。请使用对应架构的完整安装包。"
+  fi
+  PACKAGE_PATH="$LOCAL_PACKAGE"
 else
-  die "系统缺少 sha256sum/shasum,无法校验安装包完整性。"
-fi
+  resolve_latest_tag_now
+  set_asset_urls
 
-info "校验 SHA256..."
-# 下面这行故意不给 $SHA_ARGS 加引号:shasum 分支需要拆成两个参数(-a 256),
-# 引号会把它们粘成一个非法参数。
-if ! ( cd "$TMP_DL" && $SHA_TOOL $SHA_ARGS "$ASSET.sha256" >/dev/null ); then
-  die "安装包校验失败(SHA256 不匹配),已放弃安装,系统未做任何改动。"
+  # releases/latest/download/<资产> 是会动的指针:正文与 .sha256 是两次请求,中间只要
+  # 发布了新版本,就会拿到"旧正文 + 新校验和",校验失败但两个文件其实都没坏。
+  _dl_round=0
+  while :; do
+    _dl_round=$((_dl_round + 1))
+    fetch_to_file_trusted "$SHA_URL" "$TMP_DL/$ASSET.sha256.pre" sha || die "下载校验文件失败:$SHA_URL"
+    _expected_sha=$(awk 'NR==1{print $1}' "$TMP_DL/$ASSET.sha256.pre" 2>/dev/null | tr 'A-F' 'a-f')
+    info "下载发布包:$ASSET"
+    download_asset "$ASSET_URL" "$TMP_DL/$ASSET" "$_expected_sha" || die "下载安装包失败(已尝试所有可用来源):$ASSET_URL"
+    fetch_to_file_trusted "$SHA_URL" "$TMP_DL/$ASSET.sha256" sha || die "下载校验文件失败:$SHA_URL"
+    cmp -s "$TMP_DL/$ASSET.sha256.pre" "$TMP_DL/$ASSET.sha256" && break
+    [ "$_dl_round" -ge 3 ] && die "连续三次在下载过程中赶上新版本发布,已放弃安装,系统未做任何改动。稍后重试即可。"
+    info "下载期间发布了更新的版本,重新下载最新的安装包..."
+  done
+
+  # ---------- 校验(通过之前绝不允许写 /opt) ----------
+  if command -v sha256sum >/dev/null 2>&1; then
+    SHA_TOOL="sha256sum"
+    SHA_ARGS="-c"
+  elif command -v shasum >/dev/null 2>&1; then
+    SHA_TOOL="shasum"
+    SHA_ARGS="-a 256 -c"
+  else
+    die "系统缺少 sha256sum/shasum,无法校验安装包完整性。"
+  fi
+
+  info "校验 SHA256..."
+  # 下面这行故意不给 $SHA_ARGS 加引号:shasum 分支需要拆成两个参数(-a 256),
+  # 引号会把它们粘成一个非法参数。
+  if ! ( cd "$TMP_DL" && $SHA_TOOL $SHA_ARGS "$ASSET.sha256" >/dev/null ); then
+    die "安装包校验失败(SHA256 不匹配),已放弃安装,系统未做任何改动。"
+  fi
+  info "校验通过。"
+  PACKAGE_PATH="$TMP_DL/$ASSET"
 fi
-info "校验通过。"
 
 # ---------- 铺装(校验通过后才允许写 /opt) ----------
 mkdir -p "$INSTALL_ROOT" || die "无法创建 $INSTALL_ROOT(权限不足?)。"
-if ! extract_tgz "$TMP_DL/$ASSET" "$INSTALL_ROOT"; then
+if ! extract_tgz "$PACKAGE_PATH" "$INSTALL_ROOT"; then
   # 解包失败:清理刚解出来的半成品,但保留可能存在的 data/(见 check_existing_install)。
   for entry in "$INSTALL_ROOT"/*; do
     [ -e "$entry" ] || continue

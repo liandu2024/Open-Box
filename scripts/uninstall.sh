@@ -396,7 +396,9 @@ fi
 # 「XHR request timed out」,后台却把整个安装删干净了。所以这里加一道与页面无关的兜底:父进程
 # 是 rpcd 就当作带了 --detach。这样旧页面拿到的是一个秒回的成功结果,不会再报超时;SSH 下跑
 # (父进程是 shell)行为完全不变,交互问"data 留不留"照旧。
-if [ "$DETACH" = "0" ] && [ "$(cat "/proc/$PPID/comm" 2>/dev/null)" = "rpcd" ]; then
+if [ "${OPENBOX_FROM_OPKG:-0}" = "1" ]; then
+  DETACH=0
+elif [ "$DETACH" = "0" ] && [ "$(cat "/proc/$PPID/comm" 2>/dev/null)" = "rpcd" ]; then
   DETACH=1
 fi
 
@@ -522,7 +524,7 @@ rm -rf /tmp/luci-*cache* 2>/dev/null || true
 # 才知道;所以直接尝试重定向,并且必须放在 if 的测试位置上,这样即使打开失败,
 # set -e 也不会把整个脚本杀掉(杀掉的话就会停在"服务已停、文件已删,但数据目录
 # 还没处理"的半吊子状态)。
-if [ "$PURGE" -eq 0 ] && [ -e "$INSTALL_ROOT/data" ]; then
+if [ "$PURGE" -eq 0 ] && [ "${OPENBOX_FROM_OPKG:-0}" != "1" ] && [ -e "$INSTALL_ROOT/data" ]; then
   if printf '是否保留 %s/data(数据库、订阅、规则集等)?[Y/n] ' "$INSTALL_ROOT" > /dev/tty 2>/dev/null; then
     if read -r ans < /dev/tty 2>/dev/null; then
       case "$ans" in
@@ -567,6 +569,23 @@ for _tmp in ${UNINSTALL_TMP_PARENT:-$(dirname -- "$INSTALL_ROOT")}/.open-box-ins
   [ -e "$_tmp" ] || continue
   safe_rm_rf "$_tmp"
 done
+
+# 若本次安装来自 OpenWrt .ipk(opkg) 或 .apk(apk),同步清理包管理器登记状态,避免「系统 → 软件包」残留已安装幽灵项;
+# 从包管理器卸载脚本回调进入(OPENBOX_FROM_OPKG=1)时跳过,避免锁冲突和递归。
+# opkg 与 apk 分开独立检查(兼容 OpenWrt 25+ 同时存在 opkg 兼容包装脚本的场景);
+# apk-tools 会清洗子脚本环境变量,使用原生 --no-scripts 禁止重复触发 .pre-deinstall。
+if [ "$PLATFORM" = "openwrt" ] && [ "${OPENBOX_FROM_OPKG:-0}" != "1" ]; then
+  if command -v opkg >/dev/null 2>&1; then
+    if opkg status open-box 2>/dev/null | grep -Eq '^Status:.* installed([[:space:]]|$)'; then
+      OPENBOX_SKIP_OPKG_PRERM=1 opkg remove open-box >/dev/null 2>&1 || true
+    fi
+  fi
+  if command -v apk >/dev/null 2>&1; then
+    if apk info -e open-box >/dev/null 2>&1; then
+      apk del --no-scripts open-box >/dev/null 2>&1 || true
+    fi
+  fi
+fi
 
 # ---------- 不重启 rpcd ----------
 # 以前这里会 /etc/init.d/rpcd restart"让 LuCI 忘掉已删除的页面"。实测代价太大:LuCI 的登录
