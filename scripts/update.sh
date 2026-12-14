@@ -1830,7 +1830,9 @@ if [ -n "$PROBE_CHANNEL" ]; then
     echo "fail 无法创建临时目录"
     exit 0
   }
-  trap 'safe_rm_rf "$TMP_DL"' EXIT INT TERM
+  trap 'safe_rm_rf "$TMP_DL"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
   PROBE_START_MS=$(now_ms)
   # 探测沿用已运行内核的下载入口；只读 status / socket，不启动服务或刷新 DNS。
@@ -2389,6 +2391,18 @@ ensure_dependencies() {
   if command -v opkg >/dev/null 2>&1; then _dep_pm=opkg; _dep_verb="opkg install"
   elif command -v apk >/dev/null 2>&1; then _dep_pm=apk; _dep_verb="apk add"
   elif command -v apt-get >/dev/null 2>&1; then _dep_pm=apt-get; _dep_verb="apt-get install -y --no-install-recommends"; export DEBIAN_FRONTEND=noninteractive
+  fi
+  if [ "${OPENBOX_OFFLINE_DEPS:-0}" = "1" ]; then
+    warn "离线安装模式跳过在线补齐依赖，当前缺少系统依赖:${_dep_missing# }。"
+    for _d in $_dep_missing; do
+      _dep_pkg=$(dep_pkg "$_d")
+      if [ -z "$_dep_pkg" ]; then
+        warn "仍缺 ${_d}:$(dep_effect "$_d")。这个内核模块应随系统内核自带，请检查内核配置(modprobe ${_d#kmod-} 的报错)。"
+      else
+        warn "仍缺 ${_d}:$(dep_effect "$_d")。联网后可按需执行:${_dep_pm:-opkg} update && ${_dep_verb:-opkg install} ${_dep_pkg}"
+      fi
+    done
+    return 0
   fi
   if [ -z "$_dep_pm" ]; then
     warn "缺少系统依赖:${_dep_missing# };没找到 opkg / apk / apt-get,请自行安装。"
