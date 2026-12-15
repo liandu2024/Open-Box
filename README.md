@@ -40,7 +40,7 @@ Open-Box 分两部分：**路由器端**装在路由器 / 主机上，是一体�
 
 - 优惠购买 AI 接口、机场、VPS、住宅 IP：[**安格超市**](https://blog.angeworld.cc/market)
 - 住宅 IP：[**TOPIP**](https://topip.sbs)（https://topip.sbs）
-- AI 中转站：[**SUPERDOOR 订阅服务**](https://ai.superdoor.top/)
+- 导航面板：[**AnGe-Panel**](https://panel.angeworld.cc/)
 - 按需付费 AI 服务：[**OPENDOOR**](https://ai.opendoor.sbs/)
 
 ## 路由器端
