@@ -1238,6 +1238,7 @@ download_with_progress() {
   return 1
 }
 
+_DWP_ACTIVE_PID=""
 download_with_progress_once() {
   _dwp_url="$1"
   _dwp_out="$2"
@@ -1258,6 +1259,7 @@ download_with_progress_once() {
     wget) env http_proxy="$_dwp_px" https_proxy="$_dwp_px" HTTP_PROXY="$_dwp_px" HTTPS_PROXY="$_dwp_px" all_proxy="" ALL_PROXY="" no_proxy="$_dwp_np" wget -q -T 20 -O "$_dwp_out" "$_dwp_url" & ;;
   esac
   _dwp_pid=$!
+  _DWP_ACTIVE_PID="$_dwp_pid"
   _dwp_elapsed=0
   _dwp_low=0
   _dwp_b1=0
@@ -1269,6 +1271,7 @@ download_with_progress_once() {
   while kill -0 "$_dwp_pid" 2>/dev/null; do
     if cancel_requested; then
       openbox_kill_pid "$_dwp_pid"
+      _DWP_ACTIVE_PID=""
       rm -f "$_dwp_out"
       info "收到取消请求,已终止下载并清理。"
       STATUS_SPEED=""
@@ -1295,6 +1298,7 @@ download_with_progress_once() {
       DL_FAIL_REASON="首字节停滞超过${OPENBOX_DL_CONNECT_SECS}s"
       warn "下载停滞(${DL_FAIL_REASON}),终止当前连接..."
       openbox_kill_pid "$_dwp_pid"
+      _DWP_ACTIVE_PID=""
       rm -f "$_dwp_out"
       STATUS_SPEED=""
       return 1
@@ -1309,6 +1313,7 @@ download_with_progress_once() {
         DL_FAIL_REASON="持续低速(<$((OPENBOX_DL_MIN_SPEED / 1024))KB/s达${OPENBOX_DL_LOW_SECS}s)"
         warn "下载过慢(${DL_FAIL_REASON}),终止当前连接..."
         openbox_kill_pid "$_dwp_pid"
+        _DWP_ACTIVE_PID=""
         rm -f "$_dwp_out"
         STATUS_SPEED=""
         return 1
@@ -1317,6 +1322,7 @@ download_with_progress_once() {
   done
   _dwp_rc=0
   wait "$_dwp_pid" || _dwp_rc=$?
+  _DWP_ACTIVE_PID=""
   STATUS_SPEED=""
   if [ "$_dwp_rc" -ne 0 ]; then
     rm -f "$_dwp_out"
@@ -2040,17 +2046,53 @@ recover_interrupted_upgrade() {
       [ -n "$_saved_comps" ] && _tx_comps="$_saved_comps"
     fi
   else
+    _is_go_install=0
+    [ -x "$INSTALL_ROOT/bin/openbox-panel" ] && [ -s "$INSTALL_ROOT/meta.json" ] && _is_go_install=1
     for _rc in $_tx_comps; do
+      # Node -> 纯 Go 升级已提交(.update-tx 已删)后、清理 node.old 前断电:
+      # 纯 Go 安装不再有 node/ 目录，不能将已退役的 node.old 误判为孤儿回滚，否则会把新版本误回退到旧 Node。
+      if [ "$_rc" = "node" ] && [ "$_is_go_install" = "1" ]; then
+        continue
+      fi
       if [ -e "$INSTALL_ROOT/$_rc.old" ] && [ ! -e "$INSTALL_ROOT/$_rc" ]; then
         _need_recover=1
         break
       fi
     done
+    if [ "$_need_recover" = "0" ] && [ "$_is_go_install" = "1" ] && [ -e "$INSTALL_ROOT/node.old" ] && [ ! -e "$INSTALL_ROOT/node" ]; then
+      safe_rm_rf "$INSTALL_ROOT/node.old" || true
+    fi
   fi
   [ "$_need_recover" = "1" ] || return 0
 
   _tx_state=$(cat "$UPGRADE_TX/state" 2>/dev/null || echo "orphan-old")
   warn "检测到上次升级在阶段 ${_tx_state} 意外中断，先恢复旧版本组件再继续..."
+
+  # 恢复组件前先停掉可能仍在运行的面板进程(如 verifying 阶段新面板已启动但未通过健康检查就被强杀)，
+  # 避免替换正在运行的二进制或端口冲突；恢复完成后若原本在跑再拉起。
+  _rec_panel_was_up=0
+  if [ "${PLATFORM:-}" = "systemd" ]; then
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet openbox-panel 2>/dev/null; then
+      _rec_panel_was_up=1
+      systemctl stop openbox-panel >/dev/null 2>&1 || true
+      _rec_w=0
+      while [ "$_rec_w" -lt 10 ] && systemctl is-active --quiet openbox-panel 2>/dev/null; do
+        sleep 1
+        _rec_w=$((_rec_w + 1))
+      done
+    fi
+  elif [ -n "${PANEL_SVC:-}" ] && [ -x "${PANEL_SVC:-}" ]; then
+    if "$PANEL_SVC" status 2>/dev/null | grep -q running; then
+      _rec_panel_was_up=1
+      "$PANEL_SVC" stop >/dev/null 2>&1 || true
+      _rec_w=0
+      while [ "$_rec_w" -lt 10 ] && "$PANEL_SVC" status 2>/dev/null | grep -q running; do
+        sleep 1
+        _rec_w=$((_rec_w + 1))
+      done
+    fi
+  fi
+
   _rec_failed=""
   _tx_new_only=""
   [ -r "$UPGRADE_TX/new_only" ] && _tx_new_only=$(tr '\n' ' ' < "$UPGRADE_TX/new_only" 2>/dev/null || true)
@@ -2092,6 +2134,13 @@ recover_interrupted_upgrade() {
     die "恢复上次中断的升级失败(未恢复:$_rec_failed)，已保留现场与 .old 备份，未继续替换。请手工检查 $INSTALL_ROOT 后重试。"
   fi
   [ -d "$UPGRADE_TX" ] && safe_rm_rf "$UPGRADE_TX"
+  if [ "$_rec_panel_was_up" = "1" ]; then
+    if [ "${PLATFORM:-}" = "systemd" ]; then
+      systemctl start openbox-panel >/dev/null 2>&1 || true
+    elif [ -n "${PANEL_SVC:-}" ] && [ -x "${PANEL_SVC:-}" ]; then
+      "$PANEL_SVC" start >/dev/null 2>&1 || true
+    fi
+  fi
   info "已将上次中断的升级完整恢复到升级前状态，继续检查升级..."
 }
 
@@ -2640,6 +2689,11 @@ OLD_VERSION=$(sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p' "$INSTALL_ROOT/meta.
 # 无论脚本在哪一步退出都不留半成品。
 STAGE_DIR=""
 cleanup() {
+  trap '' INT TERM
+  if [ -n "${_DWP_ACTIVE_PID:-}" ]; then
+    openbox_kill_pid "$_DWP_ACTIVE_PID" 2>/dev/null || true
+    _DWP_ACTIVE_PID=""
+  fi
   [ "${CORE_HELPERS_READY:-0}" != "1" ] || restore_core_if_suspended || true
   safe_rm_rf "$TMP_DL"
   [ -n "$STAGE_DIR" ] && safe_rm_rf "$STAGE_DIR"
@@ -3075,7 +3129,7 @@ rollback_components() {
       cp "$_rb_backup_dir/$_rb" "$INITD_DIR/$_rb$INITD_SUFFIX" || _rb_failed="$_rb_failed initd:$_rb"
     fi
   done
-  [ -n "$INITD_SUFFIX" ] && systemctl daemon-reload >/dev/null 2>&1
+  [ -n "$INITD_SUFFIX" ] && systemctl daemon-reload >/dev/null 2>&1 || true
   if [ -e "$_rb_backup_dir/meta.json" ]; then
     cp "$_rb_backup_dir/meta.json" "$INSTALL_ROOT/meta.json" || _rb_failed="$_rb_failed meta.json"
   fi
@@ -3184,7 +3238,9 @@ swap_failed() {
 # 先清理上次提交后遗留的旧 .old 目录，再创建本次升级事务目录，避免在 backing_up 前断电被误恢复成更早版本
 for comp in $COMPONENTS; do
   if [ -e "$INSTALL_ROOT/$comp.old" ]; then
-    if [ ! -e "$INSTALL_ROOT/$comp" ]; then
+    if [ "$comp" = "node" ] && [ -x "$INSTALL_ROOT/bin/openbox-panel" ] && [ -s "$INSTALL_ROOT/meta.json" ] && [ ! -e "$INSTALL_ROOT/node" ]; then
+      safe_rm_rf "$INSTALL_ROOT/$comp.old" || die "清理遗留的 ${comp}.old 失败。"
+    elif [ ! -e "$INSTALL_ROOT/$comp" ]; then
       mv "$INSTALL_ROOT/$comp.old" "$INSTALL_ROOT/$comp" || die "恢复遗留的 ${comp}.old 失败。"
     else
       safe_rm_rf "$INSTALL_ROOT/$comp.old" || die "清理遗留的 ${comp}.old 失败。"

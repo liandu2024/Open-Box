@@ -357,8 +357,19 @@ done
 
 if [ -n "$LOCAL_PACKAGE" ]; then
   [ -f "$LOCAL_PACKAGE" ] && [ -r "$LOCAL_PACKAGE" ] || die "找不到可读的本地安装包:${LOCAL_PACKAGE}"
-  _lp_dir=$(CDPATH= cd -- "$(dirname -- "$LOCAL_PACKAGE")" 2>/dev/null && pwd -P) || die "无法访问本地安装包所在目录:${LOCAL_PACKAGE}"
-  LOCAL_PACKAGE="${_lp_dir%/}/$(basename -- "$LOCAL_PACKAGE")"
+  _lp_resolved=""
+  if command -v readlink >/dev/null 2>&1; then
+    _lp_resolved=$(readlink -f "$LOCAL_PACKAGE" 2>/dev/null || true)
+  fi
+  if [ -z "$_lp_resolved" ] && command -v realpath >/dev/null 2>&1; then
+    _lp_resolved=$(realpath "$LOCAL_PACKAGE" 2>/dev/null || true)
+  fi
+  if [ -n "$_lp_resolved" ] && [ -f "$_lp_resolved" ]; then
+    LOCAL_PACKAGE="$_lp_resolved"
+  else
+    _lp_dir=$(CDPATH= cd -- "$(dirname -- "$LOCAL_PACKAGE")" 2>/dev/null && pwd -P) || die "无法访问本地安装包所在目录:${LOCAL_PACKAGE}"
+    LOCAL_PACKAGE="${_lp_dir%/}/$(basename -- "$LOCAL_PACKAGE")"
+  fi
   _ir_phys="$INSTALL_ROOT"
   if [ -d "$INSTALL_ROOT" ]; then
     _ir_phys=$(CDPATH= cd -- "$INSTALL_ROOT" 2>/dev/null && pwd -P) || _ir_phys="$INSTALL_ROOT"
@@ -1596,13 +1607,13 @@ if [ -n "$LOCAL_PACKAGE" ]; then
     die "本地安装包不是有效的 .tar.gz 压缩包(文件可能损坏或不完整):${LOCAL_PACKAGE}"
   fi
   _local_meta=""
-  if tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ]; then
+  if tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ] && [ ! -L "$TMP_DL/meta.json" ]; then
     _local_meta="$TMP_DL/meta.json"
-  elif tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" ./meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ]; then
+  elif tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" ./meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ] && [ ! -L "$TMP_DL/meta.json" ]; then
     _local_meta="$TMP_DL/meta.json"
-  elif command -v busybox >/dev/null 2>&1 && busybox tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ]; then
+  elif command -v busybox >/dev/null 2>&1 && busybox tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ] && [ ! -L "$TMP_DL/meta.json" ]; then
     _local_meta="$TMP_DL/meta.json"
-  elif command -v busybox >/dev/null 2>&1 && busybox tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" ./meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ]; then
+  elif command -v busybox >/dev/null 2>&1 && busybox tar -xzf "$LOCAL_PACKAGE" -C "$TMP_DL" ./meta.json >/dev/null 2>&1 && [ -f "$TMP_DL/meta.json" ] && [ ! -L "$TMP_DL/meta.json" ]; then
     _local_meta="$TMP_DL/meta.json"
   fi
   [ -n "$_local_meta" ] || die "本地安装包缺少 meta.json，不是有效的 Open-Box 路由器安装包:${LOCAL_PACKAGE}"
@@ -1610,6 +1621,11 @@ if [ -n "$LOCAL_PACKAGE" ]; then
   [ -n "$_pkg_arch" ] || die "无法从本地安装包的 meta.json 读取目标架构:${LOCAL_PACKAGE}"
   if [ "$_pkg_arch" != "$ARCH" ]; then
     die "本地安装包架构不匹配:包内为 ${_pkg_arch}，当前设备为 ${ARCH}(${RAW_ARCH})。请使用对应架构的完整安装包。"
+  fi
+  _pkg_list=$(tar -tzf "$LOCAL_PACKAGE" 2>/dev/null || { command -v busybox >/dev/null 2>&1 && busybox tar -tzf "$LOCAL_PACKAGE" 2>/dev/null; } || true)
+  if ! printf '%s\n' "$_pkg_list" | grep -Eq '^(\./)?bin/sing-box$' || \
+     ! printf '%s\n' "$_pkg_list" | grep -Eq '^(\./)?panel/server/resources/geodata/'; then
+    die "本地安装包不完整（缺少内核 bin/sing-box 或 Geo 数据，可能是差异更新组件包 -app/-kernel/-geo.tar.gz）。请使用完整安装包 open-box-<版本>-linux-${ARCH}.tar.gz。"
   fi
   PACKAGE_PATH="$LOCAL_PACKAGE"
 else
