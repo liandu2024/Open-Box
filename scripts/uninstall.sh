@@ -553,7 +553,7 @@ else
   # OOM-kill)可能残留 "$INSTALL_ROOT/.update-stage.<pid>"(约 200MB,见
   # update.sh 里 cleanup_stale_stage_dirs 的说明)。这里显式清掉,避免用户以为
   # "已卸载、只留了 data/" 但其实还藏着一个隐藏大目录。
-  for entry in "$INSTALL_ROOT"/.update-stage.*; do
+  for entry in "$INSTALL_ROOT"/.update-stage.* "$INSTALL_ROOT/.update-tx"; do
     [ -e "$entry" ] || continue
     safe_rm_rf "$entry"
   done
