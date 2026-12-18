@@ -14,13 +14,14 @@ rm -f /tmp/openbox-core.pid /tmp/openbox-supervisor.pid /tmp/openbox-panel.pid
 for scope in all default eth0; do
  [ "$(cat "/proc/sys/net/ipv4/conf/$scope/send_redirects")" = 0 ] || { echo "Set send_redirects=0 ($scope) in Compose" >&2; exit 1; }
 done
-# 独立容器网卡的同口转发做伪装，避免旁路由直连回程绕过容器。
+# 独立容器网卡的转发做伪装，避免旁路由直连回程绕过容器；排除 openbox-tun，
+# 防止代理回写给局域网终端的 Full Cone / STUN / WebRTC 异源新入向 UDP 源 IP 被改写为容器 IP。
 if [ "${OPENBOX_MASQUERADE:-1}" = 1 ]; then
  if ! nft -f - <<'NFT'
 table ip openbox_docker {
  chain postrouting {
   type nat hook postrouting priority srcnat; policy accept;
-  meta iif != 0 oifname "eth0" masquerade
+  meta iif != 0 iifname != "openbox-tun" oifname "eth0" masquerade
  }
 }
 NFT
