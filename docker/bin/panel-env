@@ -33,15 +33,18 @@ done
 # Go 面板内存档位(与 openbox-panel/main.go 对齐,按有效内存总量自适应,同时允许 GOMEMLIMIT / GOGC 显式覆盖)
 if [ "$mem_total_kb" -lt 393216 ]; then
  auto_go_mem="48MiB"
- auto_go_gc="70"
+ auto_go_gc="65"
 elif [ "$mem_total_kb" -lt 786432 ]; then
- auto_go_mem="88MiB"
- auto_go_gc="85"
+ auto_go_mem="72MiB"
+ auto_go_gc="75"
+elif [ "$mem_total_kb" -lt 1179648 ]; then
+ auto_go_mem="104MiB"
+ auto_go_gc="75"
 elif [ "$mem_total_kb" -lt 1572864 ]; then
  auto_go_mem="176MiB"
  auto_go_gc="100"
 else
- auto_go_mem="256MiB"
+ auto_go_mem="224MiB"
  auto_go_gc="100"
 fi
 export OPENBOX_PANEL_GOMEMLIMIT="${OPENBOX_PANEL_GOMEMLIMIT:-${GOMEMLIMIT:-$auto_go_mem}}"
