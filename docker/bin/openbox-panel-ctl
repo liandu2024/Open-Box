@@ -1,7 +1,16 @@
 #!/bin/sh
+PID="${OPENBOX_PANEL_PID_FILE:-/tmp/openbox-panel.pid}"
+panel_pid() {
+ [ -s "$PID" ] || return 1
+ _p=$(cat "$PID" 2>/dev/null) || return 1
+ case "$_p" in ''|*[!0-9]*) return 1 ;; esac
+ [ "$_p" -gt 1 ] || return 1
+ grep -q 'openbox-panel' "/proc/$_p/cmdline" 2>/dev/null || return 1
+ printf '%s\n' "$_p"
+}
 case "${1:-}" in
- status|running) [ -s /tmp/openbox-panel.pid ] && kill -0 "$(cat /tmp/openbox-panel.pid)" 2>/dev/null && { echo running; exit 0; }; echo inactive; exit 3;;
+ status|running) if _p=$(panel_pid) && kill -0 "$_p" 2>/dev/null; then echo running; exit 0; fi; echo inactive; exit 3;;
  enabled|enable|start) exit 0;;
- restart|reload) [ -s /tmp/openbox-panel.pid ] && kill "$(cat /tmp/openbox-panel.pid)";;
+ restart|reload) if _p=$(panel_pid); then kill "$_p"; else exit 1; fi;;
  *) echo 'The panel lifecycle is managed by Docker; use docker compose stop/restart' >&2; exit 1;;
 esac
