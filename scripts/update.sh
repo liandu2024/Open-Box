@@ -1702,8 +1702,8 @@ probe_mirror_prefix() {
   candidate="$1"
   probe_file="$TMP_DL/.mirror-probe"
   rm -f "$probe_file"
-  _pm_old_ch="$CHANNEL"
-  _pm_old_mp="$MIRROR_PREFIX"
+  _pm_old_ch="${CHANNEL:-}"
+  _pm_old_mp="${MIRROR_PREFIX:-}"
   if [ "$candidate" = "direct" ]; then
     CHANNEL="direct"
     MIRROR_PREFIX=""
@@ -1981,7 +1981,11 @@ done
 #                    curl 与 wget、建不了临时目录等)
 # 不用退出码区分成功/失败:调用方(status.js)只需要读 stdout 的第一个词,不必再
 # 分支处理"exec 本身报错"与"渠道探测失败"两种情况。
+# --probe 不经过 resolve_channel,set -u 下必须先把 CHANNEL / MIRROR_PREFIX 初始化好
+# (probe_mirror_prefix 会保存并在结束后恢复它们)。
 if [ -n "$PROBE_CHANNEL" ]; then
+  CHANNEL="auto"
+  MIRROR_PREFIX=""
   PROBE_RAW_ARCH=$(uname -m 2>/dev/null || true)
   case "$PROBE_RAW_ARCH" in
     x86_64) ARCH="x64" ;;
