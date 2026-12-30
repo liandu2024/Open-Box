@@ -39,7 +39,7 @@ Open-Box 分两部分：**路由器端**装在路由器 / 主机上，是一体�
 8. [之前更快，现在更稳！ 延时 x 带宽 x 抖动 + 业务择优 的  Open-Box 的大更新](https://youtu.be/_Y2VeP4fYkk)
 9. [Sing-Box + Mihomo 双核引擎，Open-Box 自我进化，性能拔尖，内存骤降！](https://youtu.be/m4JrFPYdEMk)
 10. [AnGe-Panel v2.78 开放生态：对接 Open-Box + AI 智能管理书签 + OIDC 登录 + 批量修改 + 插件上架 Chrome 商店](https://youtu.be/VuIoetkET88)
-11. [Open-Box 超级大招：云浏览器排错，终结分流混乱！极致的性能+内存优化，Sing-Box & Mihomo 双核更新！](https://youtu.be/2snruD0xVT8)
+11. [Open-Box 超级大招：云浏览器排错，终结分流混乱！极致的性能+内存优化，链式代理，Sing-Box & Mihomo 双核更新！](https://youtu.be/2snruD0xVT8)
 
 ## 推荐服务
 
