@@ -5,11 +5,19 @@
 私有源码不推 GitHub，托管 CI 不会运行。提交或构建候选版本前，先在源码工作区执行：
 
 ```sh
-sh scripts/preflight.sh          # git diff --check、Go 测试、面板全部测试、vue-tsc
-sh scripts/preflight.sh --quick  # 跳过 vue-tsc，适合只改后端的快速检查
+sh scripts/preflight.sh          # git diff --check、Go 测试、面板全部测试、ESLint、Go/JS 配置对照、vue-tsc
+sh scripts/preflight.sh --quick  # 跳过原生测试程序构建、额外脚本测试、vue-tsc 和 Kotlin 测试
 ```
 
 `--quick` 不能替代发版前的完整回归；真正的发布验收仍按下文逐项执行。
+
+## 源码备份
+
+安装 `age`，在仓库外保存恢复用私钥，核对接收公钥。将外接盘或 NAS 挂到已有目录后执行
+`sh scripts/backup-source-bundle.sh /Volumes/Backup "$AGE_RECIPIENT"`。
+脚本校验包含所有 Git 引用及历史的 bundle，仅将加密文件放到目标目录。未提交的文件不在备份内。
+定期在受控的本地目录用 `age -d -i "$IDENTITY" -o source.bundle "$BACKUP"` 解密，
+执行 `git bundle verify /受控目录/source.bundle` 核对可恢复性，验证完移除解密副本。
 
 ## 每次安装 / 升级验证后：清理测试残留
 
@@ -25,6 +33,10 @@ sh scripts/preflight.sh --quick  # 跳过 vue-tsc，适合只改后端的快速�
 
 路由器端或客户端每次发版前，都检查[安格视界频道的最新视频](https://www.youtube.com/@Ange-Digital-Life/videos?hl=zh-CN)，不能只依赖面板的动态教程列表。
 
+运行 `python3 scripts/release-verify/sync-youtube-readme.py --public-readme "$PUBLIC_ROOT/README.md" --check` 检查三个文件。
+发现差异时去掉 `--check` 更新，复核 diff 后再跑检查。频道只列最近一批，工具保留随包历史。
+可用 `--page` 离线核对已保存的频道页面，离线结果不能证明频道最新。
+
 1. 查看频道最新上传的视频，筛选标题含 `Open-Box` 或 `openbox` 的条目（不区分大小写），核对视频链接、原标题和发布顺序。
 2. 更新源码工作区及公开发布工作区 `README.md` 的「使用说明视频」，按发布先后排列、按视频 ID 去重，保留旧教程。没有新视频时不重复添加。
 3. 同步源码工作区的 `panel/server/defaults/tutorial-videos.json`，使新安装及离线首次打开也有相同的教程列表；在提交和打包前完成。
@@ -39,7 +51,8 @@ python3 scripts/bundle-geodata.py .build-cache/geodata
 node panel/scripts/gen-geo-catalog.mjs --geo-dir .build-cache/geodata
 python3 scripts/bundle-geodata.py .build-cache/geodata --check-current
 node panel/scripts/gen-geo-catalog.mjs --geo-dir .build-cache/geodata --check
-python3 scripts/check-geodata.py .build-cache/geodata panel/.tools/sing-box 1.14.1
+. scripts/singbox-tcp-dns-hotfix/versions.sh
+python3 scripts/check-geodata.py .build-cache/geodata panel/.tools/sing-box "$SINGBOX_UPSTREAM_VERSION"
 node --test panel/scripts/geo-catalog.test.mjs
 ```
 
@@ -68,7 +81,7 @@ Node 使用 24。生成器按该快照的文件清单生成分类，不再向另
 本次包含客户端安装包时，按已定的客户端内核同步规范 §8，提供与实际构建提交一致的内核侧源码；不能仅上传路由器 sing-box 源码包。以下命令只导出白名单内的已提交文件，不读取本机签名、配置、界面或桌面服务源码：
 
 ```sh
-python3 scripts/package-client-kernel-source.py --commit <客户端实际构建提交> --version 0.1.354 --kernel-source <产物目录>/sing-box-1.14.1-openbox-tcp30-source.tar.gz --output <产物目录>
+python3 scripts/package-client-kernel-source.py --commit "$CLIENT_COMMIT" --version "$CLIENT_VERSION" --kernel-source "$CLIENT_KERNEL_SOURCE" --output "$OUT"
 ```
 
 将 `open-box-client-<版本>-kernel-side-source.tar.gz` 及其 `.sha256` 一起上传。解包核对 `SOURCE-MANIFEST.json` 的提交和文件摘要、包含 Android 隧道模块 / iOS 网络扩展及其 Go/Kotlin 依赖、不含 UI、独立桌面服务、私钥、签名和用户数据，再在公开下载验收中逐字节核对。
@@ -96,117 +109,140 @@ python3 scripts/release-verify/release-maintenance.py --apply
 业务优选变更除配置、模型和并发回归外，还运行以下隔离验收。脚本只监听回环地址，用三个本地 HTTP 代理模拟节点，不使用真实订阅、不修改路由器配置或路由表：
 
 ```sh
-OPENBOX_TEST_SINGBOX=/path/to/candidate/sing-box node scripts/release-verify/business-preference.mjs
+export OPENBOX_TEST_SINGBOX=/path/to/candidate/sing-box
+node scripts/release-verify/business-preference.mjs
 ```
 
 验收覆盖：拨号失败的有界备用、建连后首响应前 EOF 不重放已发送数据但影响下一条连接、目标故障不污染其他目标、实际出口与组默认节点分离，以及负载均衡在节点评分开关两种状态下仍将并发连接分散到空闲节点。业务统计应包含自动优选与负载均衡，且不泄露目标域名。三套发布验证环境运行同一脚本和同一候选内核，记录结果；模型的时间推进、候选轮换、公平试用和租约竞态由内核专项测试验证。
 
 ## 内存与吞吐基准
 
-基准脚本仅用于测试，不进入面板运行流程。`bench-net/main.go` 是标准库实现的本地 HTTP/DNS 数据源和计数客户端，需用 Go 编译为目标 Linux 架构；它不访问外网。
+从对应架构的候选包取出 `bin/sing-box`，将 `OPENBOX_TEST_SINGBOX` 设为它的绝对路径。使用 Node 24 测试工具分别验证关闭和启用评分的回环吞吐。
 
 ```sh
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o <测试目录>/verify/bench-net scripts/release-verify/bench-net/main.go
-# arm64 使用 GOARCH=arm64
+OPENBOX_TEST_BANDWIDTH=0 node scripts/release-verify/load-balance-throughput.mjs
+OPENBOX_TEST_BANDWIDTH=1 node scripts/release-verify/load-balance-throughput.mjs
 ```
 
-将 `benchmark-api.mjs`、`benchmark-metrics.sh` 和目标架构的 `bench-net` 放入 Docker 宿主的测试目录 `verify/`，在该宿主运行：
+记录同一设备、相同采样窗口内的空闲和传输 CPU、完成率、字节数、耗时及峰值内存。另测真实代理流量，区分回环、HTTP CONNECT 和 LAN TUN。面板、内核各自的历史峰值可能不同时出现。容器同时记录 cgroup 限额、用量、可回收缓存、CPU 时间和节流计数。
+
+`bench-net/main.go` 是本地 HTTP/DNS 数据源和计数客户端，使用 Go 标准库。按 Linux 目标架构设置 `GOARCH` 为 `amd64` 或 `arm64`。
 
 ```sh
-python3 scripts/release-verify/docker-benchmark.py --arch x64 --root <测试目录> --baseline open-box:0.1.324 --candidate open-box:0.1.325
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$VERIFY_DIR/bench-net" scripts/release-verify/bench-net/main.go
 ```
 
-脚本使用独立的容器、网络和数据目录，固定 1000 个合成节点、四条 HTTP 流，本地 SOCKS5 代理不带加密。默认按 1 Gbit/s 的目标速率运行；`--mbps 0 --label uncapped --cases baseline,default` 可测不设速率上限的结果。后者仍受虚拟接口、数据源和测试 CPU 配额限制，不代表物理网卡或真实加密代理的最大吞吐，不同宿主的结果不能直接比较。
-
-面板/内核 RSS 和进程历史峰值分别记录；容器同时记录 cgroup 内存、去除 inactive_file 后的工作集近似值、CPU 时间和节流计数。各进程的历史峰值不一定同时发生，不要将两列相加作为容器峰值。每个 JSON 保留逐秒样本和原始吞吐计数；导入和生成配置阶段包含在采样中。
-
-`native-benchmark.py` 可通过 SSH 在 OpenWrt/Linux 开发机的临时网络命名空间运行同一组配置和数据源。先将 Docker 基准生成的 `auto-config.json`、`tun-config.json`、数据目录 `flip/`、`socks.json` 和 x64 `bench-net` 复制到该机器的独立测试目录，并将两份配置分别命名为 `auto.json`、`tun.json`。脚本以较低优先级运行，默认目标 250 Mbit/s，可通过 `--mbps` 调整。它不停止现有服务、不修改宿主路由或防火墙、不安装软件包，结束后检查原服务 PID 并清理自己的命名空间。
+历史脚本 `docker-benchmark.py` 依赖容器内 Node，`native-benchmark.py` 用旧版 Node 命令行查找面板。当前 Go 安装包不带 Node，使用这些脚本前需单独提供兼容的测试运行时并核准 Go 面板 PID。日志轮转测试只能在临时容器内运行，挂载与镜像相容的测试用 Node 24 可执行文件及依赖，覆盖默认入口。不得对现用网关运行。
 
 ```sh
-python3 scripts/release-verify/native-benchmark.py --host <OpenWrt开发机别名> --platform openwrt --source <测试目录> --output <结果.json>
-python3 scripts/release-verify/native-benchmark.py --host <Linux开发机别名> --sudo --platform linux --source <测试目录> --output <结果.json>
+docker run --rm --network none -v "$VERIFY_DIR:/verify:ro" --entrypoint /verify/node "open-box:${TAG#v}" --test /verify/docker-log-rotation.test.mjs
 ```
 
-`docker-log-rotation.test.mjs` 必须在覆盖 entrypoint 的临时容器运行，不能对现有网关执行。它验证持续打开的写入句柄、定时轮转、两份归档、近期 FATAL 和输出边界。
+## 发布签名准备
+
+维护者离线保管 Ed25519 私钥，使用未加密的 PKCS#8 PEM 私钥文件，存放在源码树和公开附件目录之外。只将 32 字节原始公钥的 64 位十六进制值填入 `core/engine/releaseverify/verify.go` 的 `ReleaseVerifyPublicKeyHex`。执行下列同步命令后，将公钥和两份独立脚本一并提交，再按下文锁定候选提交。
 
 ```sh
-docker run --rm --network none -v <测试目录>/verify:/verify:ro --entrypoint /opt/open-box/node/bin/node open-box:0.1.325 --test /verify/docker-log-rotation.test.mjs
+go -C core/engine run ../../scripts/sign-release-manifest.go --sync-public-key
+export OPENBOX_RELEASE_SIGN_KEY_FILE='/绝对路径/离线发布私钥.pem'
+go -C core/engine run ../../scripts/sign-release-manifest.go --check-key
 ```
 
-发版在本机打包(`scripts/build-release.sh`),源码不推 GitHub,所以没有 CI。以前是先发布、再用公开命令在两台 x86_64
-机器上装一遍——验收之前用户已经能下载到,arm64 的包从来没跑过(审查第十七项)。现在按下面的顺序:**验收全过才发布**。
+缺少公钥、脚本公钥不同步、私钥缺失或不匹配都会阻止正式路由器打包。仅开发试打包可显式设置 `OPENBOX_ALLOW_DEV_VERSION=1` 且不提供私钥，使用独立产物目录。未签名的开发产物禁止发布。Linux 客户端也使用同一编译期公钥，正式打包前可用 `--check-public-key` 检查。
 
-## 1. 打包
+## 1. 锁定候选提交并打包
 
-在干净的 `git worktree` 里打(打包脚本会拒绝有未提交改动的工作区、拒绝不是 `vX.Y.Z` 的版本号,见 build-release.sh 开头):
+只在 `/Users/ange/Code/Open-Box` 的 `source/main` 上开发、验收、打包。准备好教程、Geo 及本次改动，提交并通过完整门禁。核对公开版本后设置 `TAG` 为新版本 `vX.Y.Z`，`OUT` 为缓存目录之外的空产物目录。保存 `EXPECTED_COMMIT` 贯穿构建、验收和上传，不能从待验包反推预期提交号。
 
 ```sh
-OPENBOX_VERSION=v0.1.266 ... sh scripts/build-release.sh x64 <产物目录>
-OPENBOX_VERSION=v0.1.266 ... sh scripts/build-release.sh arm64 <产物目录>
+test "$(git branch --show-current)" = source/main || exit 1
+: "${TAG:?设置候选版本}" "${OUT:?设置产物目录}"
+EXPECTED_COMMIT=$(git rev-parse HEAD)
+export EXPECTED_COMMIT
+OPENBOX_VERSION="$TAG" sh scripts/build-release.sh all "$OUT" || exit 1
+test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT" || exit 1
 ```
 
-## 2. 发布前验收(Release 还没建)
+禁止使用 `OPENBOX_ALLOW_DIRTY`、`OPENBOX_ALLOW_DEV_VERSION` 发布。逐一核对 x64、arm64 完整包及 app 组件的 `meta.json`，确认 `version`、`arch`、`sourceCommit`、`geoVersion` 和 `panelRuntime=go-static`。检查完整包内程序和面板资源属主为 `0:0`。核对独立 `install.sh`、`update.sh`、`uninstall.sh` 及各自 SHA256，独立 `update.sh` 要与完整包内文件逐字节相同。
 
-发布目录必须包含 `install.sh`、`update.sh`、`uninstall.sh` 及各自的 `.sha256`，不能只检查安装包。
-`update.sh` 与完整安装包内的同名文件必须字节一致；旧版面板会先请求
-`releases/latest/download/update.sh`，缺少这个独立资产会在下载升级包之前失败，关闭 FakeIP 无效。
-
-1. 本机起假镜像,把产物目录当 GitHub Release 的镜像前缀提供出去:
-
-   ```sh
-   python3 scripts/release-verify/fake-mirror.py --dir <产物目录> --tag v0.1.266 --port 8765
-   ```
-
-2. 两台 x86_64 机器上全新安装(OpenWrt 开发路由器会先备份、验完还原 data / etc):
-
-   ```sh
-   sh scripts/release-verify/run-host.sh openbox-dev install MIRROR=http://192.168.3.9:8765 TAG=v0.1.266
-   sh scripts/release-verify/run-host.sh ubuntu23 install MIRROR=http://192.168.3.9:8765 TAG=v0.1.266
-   ```
-
-   验:版本号、meta.json 里的源码提交、面板 `/api/health`、命令行、LuCI 视图 / glibc Node、没有残留 `.old`、内核起得来、本机上网。
-
-3. 升级路径(从当前公开版本升到新版本,从 Release 资产入口取新的 update.sh):
-
-   ```sh
-   sh scripts/release-verify/run-host.sh ubuntu23 upgrade MIRROR=http://192.168.3.9:8765 TAG=v0.1.266
-   ```
-
-   当前公开版本默认经 ghfast.top 装;镜像慢的时候加 `OLD_MIRROR=direct` 直连 GitHub(2026-09-30 ghfast.top 给
-   ubuntu23 只有 6 KB/s,直连约 1 MB/s)。direct 只在机器自己就能直连 GitHub 时能用(ubuntu23 可以);开发路由器卸掉
-   内核之后直连 GitHub 不通(拿到真实地址、连接超时),用默认的 ghfast.top。取脚本之前会先停本机内核(内核开着时直连
-   GitHub 会被它重置),要用的脚本都先取到才动机器,取不到就把内核拉回来、原样退出;数据备份在 `/root/ob-verify-backup`,
-   半路断了下次会沿用、不覆盖。
-
-   OpenWrt 也跑一遍:`sh scripts/release-verify/run-host.sh openbox-dev upgrade MIRROR=http://192.168.3.9:8765 TAG=v0.1.266`。
-
-4. arm64:`sh scripts/release-verify/arm64-vm.sh <产物目录>/open-box-v0.1.266-linux-arm64.tar.gz`(虚拟机准备见 `vz/README.md`)。
-
-5. 改过升级脚本的回退逻辑时,再验一次「新版本面板起不来 → 整体回退」:另打一个故意起不来的包(比如在临时 worktree 里给
-   `panel/server/index.mjs` 开头加一行 `throw new Error('verify rollback')`,`OPENBOX_VERSION=v0.1.267 OPENBOX_ALLOW_DIRTY=1` 打 x64),
-   另起一个假镜像(`--port 8766 --tag v0.1.267`),在已经装着新版本的机器上:
-
-   ```sh
-   sh scripts/release-verify/run-host.sh openbox-dev rollback MIRROR=http://192.168.3.9:8766 TAG=v0.1.266 BAD_TAG=v0.1.267
-   ```
-
-## 3. 发布,再用公开命令验一遍
-
-`gh release create` 上传产物,附件里再带一份 `release-notes.md`(和发布说明同一份:面板「发现新版本」弹窗取更新日志时
-先直连 GitHub API,不通才从镜像取这个附件,见 panel/server/system/updater.mjs 的 fetchReleaseNotes);同步公开分支(README 一键安装拉的是它);
-公开说明不加入内部 HTML 注释标记（旧版面板会原样显示）；客户端下载区块以 `### 客户端下载` 标题维护。验收时检查升级弹窗实际内容，而不只看 GitHub 的 Markdown 渲染。
-等镜像缓存跟上之后:
+Docker 用同批完整包和同一提交的 `docker/` 构建。下列步骤每个架构单独执行。默认镜像标签均为 `open-box:X.Y.Z`，切换架构前先保存对应镜像并核对归档。不要覆盖正在使用的镜像引用。
 
 ```sh
-curl -fsSL https://github.com/liandu2024/Open-Box/releases/latest/download/update.sh -o /tmp/openbox-release-update.sh
-curl -fsSL https://github.com/liandu2024/Open-Box/releases/latest/download/update.sh.sha256 -o /tmp/openbox-release-update.sh.sha256
-sh -n /tmp/openbox-release-update.sh
-sh scripts/release-verify/run-host.sh openbox-dev install MIRROR=https://ghfast.top TAG=v0.1.266
-sh scripts/release-verify/run-host.sh ubuntu23 install MIRROR=https://ghfast.top TAG=v0.1.266
+EXPECTED_COMMIT="$EXPECTED_COMMIT" sh scripts/build-docker.sh "$ARCH" "$OUT" || exit 1
+# 导出 open-box-${TAG}-docker-linux-${ARCH}.tar.gz 和同名 .sha256，核对镜像架构、版本和 sourceCommit。
 ```
 
-核对上述公开下载脚本与发布目录中的 `update.sh` SHA256 相同，并检查远端 Release 资产清单包含三份独立脚本及校验文件。
-还要从上一正式版的**已安装升级入口**启动一次升级，覆盖它先获取最新脚本再接力执行的过程；仅手动运行新脚本不能替代这项验证。
+路由器打包会自动签署当前目录中的公开附件。加入 Docker、客户端、`release-notes.md` 和校验文件后，在验收前对最终附件目录再签一次。仅发客户端也按对应 Release 标签执行。`OUT` 使用绝对路径，目录中只放本次需要公开的文件。
+
+```sh
+go -C core/engine run ../../scripts/sign-release-manifest.go --version "$TAG" --dir "$OUT" || exit 1
+```
+
+一同上传 `open-box-release-manifest.json` 和 `open-box-release-manifest.json.sig`。前者包含版本、发布时间和每个附件的文件名、字节数及 SHA256，后者是覆盖完整原始 JSON 字节的 64 字节 Ed25519 分离签名。签署后不得重新排版或修改附件。公开下载后逐字节核对两份文件，确认完整包和 app 组件的 `meta.json` 都有 `releaseVerifier=ed25519-v1`。
+
+首次迁移到签名版时，使用已从可信渠道核实的安装或升级脚本。旧脚本自身不能追溯获得验签能力。旧面板缺少验签标志时，脚本优先使用宿主 OpenSSL 3。若无可用工具且验收只使用一个本地镜像，请先在验收环境安装支持 Ed25519 的 OpenSSL 3。已启用验签的安装与升级遇到缺签、签名无效或目标版本不同会中止。
+
+## 2. 三环境发布前验收
+
+`192.168.3.1` 仅允许只读检查。核对 SSH 目标和端口后再启动安装验收，脚本会停止服务、备份、卸载并恢复数据。每套环境都要完成全新安装、从当前公开版升级、启动、核心功能回归，记录版本号、提交、测试项、结果与清理情况。任何一项失败都先修复并重新验收。
+
+| 环境 | 目标 | 重点 |
+| --- | --- | --- |
+| OpenWrt | `192.168.3.35` | 面板 3036、LuCI、DNS、真实代理流量 |
+| Ubuntu | `192.168.3.23` | 面板 2026、systemd、DNS、数据恢复 |
+| Docker | `192.168.3.210` | 宿主 `192.168.3.21`，检查实际容器网络、挂载及升级后数据 |
+
+Docker 宿主预加载并校验旧版及候选镜像后，执行
+`TAG="$TAG" OLD_TAG="$OLD_TAG" EXPECTED_COMMIT="$COMMIT" sh scripts/release-verify/verify-docker.sh > docker-check.json`。
+默认仅做隔离安装、挂载升级、健康和双内核配置检查，不代表已验收 .210。
+核对目标并准备恢复方案后，加 `--upgrade-existing` 才会更新实际网关。仅对无引用的专用测试标签使用 `--remove-old-test-image`。
+
+在本机启动候选镜像。用 `--scripts` 指定同批安装脚本目录，避免读到工作区后续改动。
+
+```sh
+python3 scripts/release-verify/fake-mirror.py --dir "$OUT" --scripts "$OUT" --tag "$TAG" --port 8765
+```
+
+另开终端，设置相同的 `TAG`、`EXPECTED_COMMIT` 和验证机可访问的 `MIRROR`。下列主机名是假定已核实指向对应开发机的 SSH 别名。
+
+```sh
+sh scripts/release-verify/run-host.sh openbox-dev install MIRROR="$MIRROR" TAG="$TAG" EXPECTED_COMMIT="$EXPECTED_COMMIT" PORT=3036
+sh scripts/release-verify/run-host.sh ubuntu23 install MIRROR="$MIRROR" TAG="$TAG" EXPECTED_COMMIT="$EXPECTED_COMMIT" PORT=2026
+sh scripts/release-verify/run-host.sh openbox-dev upgrade MIRROR="$MIRROR" TAG="$TAG" EXPECTED_COMMIT="$EXPECTED_COMMIT" PORT=3036
+sh scripts/release-verify/run-host.sh ubuntu23 upgrade MIRROR="$MIRROR" TAG="$TAG" EXPECTED_COMMIT="$EXPECTED_COMMIT" PORT=2026
+```
+
+逐项确认成功再继续。升级默认从 `https://ghfast.top` 获取旧版，可加 `OLD_MIRROR=direct` 或指定已核验的上一正式版镜像。核对旧版安装日志及实际升级起点。测试脚本取得所需脚本后才卸载，恢复材料位于 `/root/ob-verify-backup`。失败后保留恢复材料，复核原配置、数据库、面板端口和内核正常后再清理。
+
+Docker 先用临时容器、独立网络和数据目录验证新装。再核对 `.210` 原有安装方式、配置和镜像 ID，按[Docker 升级流程](../../docker/README.md#升级)在原挂载上验证升级。校验安装后的 `meta.json`、容器健康、持久化和连通性。仅检查宿主或仅启动临时容器均不足以完成 `.210` 验收。
+
+三套环境都要核对 CLI、纯静态 Go 面板、`/api/health`、内核启动和联网，按改动范围复测双内核、业务优选及检测策略。ARM64 另在[虚拟机](vz/README.md)中冒烟。
+
+```sh
+sh scripts/release-verify/arm64-vm.sh "$OUT/open-box-$TAG-linux-arm64.tar.gz"
+```
+
+改过升级回退逻辑时，另用隔离的故障测试包和独立镜像验证启动失败后整体回退。不得修改正式候选产物。核对故障版本 `BAD_TAG` 升级失败，原版本、提交、面板和内核均已恢复。
+
+```sh
+sh scripts/release-verify/run-host.sh openbox-dev rollback MIRROR="$BAD_MIRROR" TAG="$TAG" EXPECTED_COMMIT="$EXPECTED_COMMIT" BAD_TAG="$BAD_TAG"
+```
+
+## 3. 发布及公开下载复验
+
+全部通过后，上传验收过的同一批产物，禁止重新构建。同步公开 README 和安装脚本。发布说明、`release-notes.md` 及 SHA256 按上文核对。检查升级弹窗和公开 README，核实所有附件下载摘要与验收批次一致。
+
+```sh
+curl -fsSL https://github.com/liandu2024/Open-Box/releases/latest/download/update.sh -o "$VERIFY_DIR/update.sh"
+curl -fsSL https://github.com/liandu2024/Open-Box/releases/latest/download/update.sh.sha256 -o "$VERIFY_DIR/update.sh.sha256"
+sh -n "$VERIFY_DIR/update.sh"
+cmp "$OUT/update.sh" "$VERIFY_DIR/update.sh"
+cmp "$OUT/update.sh.sha256" "$VERIFY_DIR/update.sh.sha256"
+sh scripts/release-verify/run-host.sh openbox-dev install MIRROR=https://ghfast.top TAG="$TAG" EXPECTED_COMMIT="$EXPECTED_COMMIT" PORT=3036
+sh scripts/release-verify/run-host.sh ubuntu23 install MIRROR=https://ghfast.top TAG="$TAG" EXPECTED_COMMIT="$EXPECTED_COMMIT" PORT=2026
+```
+
+还要从上一正式版的**已安装升级入口**启动一次升级，确认旧入口获取最新脚本并接力执行。完成公开下载、安装及健康复核后，再执行上文的清理与最近 10 个 Release 保留流程。
 
 ### 下载期间保持内核运行
 

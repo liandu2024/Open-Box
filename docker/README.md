@@ -1,8 +1,8 @@
 # Open-Box Docker 旁路由
 
-在 Linux Docker Engine 上运行，与 OpenWrt / Debian 版使用同一套面板、客户端引擎和 tcp31 内核。
+在 Linux Docker Engine 上运行，与 OpenWrt / Debian 版使用同一套面板、客户端引擎和内核。
 容器通过 macvlan 或 ipvlan L2 获得独立局域网 IP。终端的 IPv4 网关和 DNS 指向容器后，由容器执行分流。
-v0.1.346 提供 x64 和 arm64 镜像下载包，包含与同版本路由器包一致的 Go 原生配置/分流核心。镜像通过 GitHub Release 分发，下载后使用 `docker load` 加载。
+提供 x64 和 arm64 镜像下载包，包含与同版本路由器包一致的 Go 原生配置/分流核心。镜像通过 GitHub Release 分发，下载后使用 `docker load` 加载。
 
 Open-Box 自有程序按闭源专有软件分发，未经许可禁止复制传播、再分发、反编译及绕过授权。用户正常安装、离线使用、升级、备份和恢复不受影响；第三方开源组件继续按原许可授权。详见 [LICENSE](../LICENSE) 和 [版权范围](../COPYRIGHT.md)。
 
@@ -34,30 +34,32 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/liandu2024/Open-
 `--interface eth0 --subnet 192.168.1.0/24 --gateway 192.168.1.1`，改端口使用 `--port`。
 脚本不会修改主路由的 DHCP 设置，安装后在面板添加节点/订阅，再让测试终端把网关和 DNS 指向容器。
 
-完全离线安装可以使用已加载镜像，或同时带有同名 `.sha256` 文件的镜像包：
+完全离线安装可以使用已加载镜像，或同时带有同名 `.sha256` 文件的镜像包。下面各段命令中的 `VERSION` 都是所选版本号，不含开头的 `v`。请先把 `X.Y.Z` 换成实际版本号。
 
 ```sh
-sudo sh docker/install.sh --offline --image open-box:0.1.346 --ip 192.168.1.2
-sudo sh docker/install.sh --offline --archive ./open-box-v0.1.346-docker-linux-x64.tar.gz --ip 192.168.1.2
+VERSION=X.Y.Z
+sudo sh docker/install.sh --offline --image "open-box:${VERSION}" --ip 192.168.1.2
+sudo sh docker/install.sh --offline --archive "./open-box-v${VERSION}-docker-linux-x64.tar.gz" --ip 192.168.1.2
 ```
 
 `--offline` 不进行网络下载，容器也使用 `--pull never`。当前镜像通过 Release 下载包分发，没有官方镜像仓库的 `docker pull` 地址。
-从另一台 LAN 设备访问面板，查看密码使用 `docker exec open-box open-box password`。
+从另一台 LAN 设备访问面板。面板密码仅保存哈希，`docker exec open-box open-box password` 只显示是否已设置密码。忘记密码时运行 `docker exec -it open-box open-box password --reset`，按提示输入两次新密码。重置会注销已有面板会话，保留订阅和配置。
 
 ## 手动下载镜像
 
-从 [v0.1.346 Release](https://github.com/liandu2024/Open-Box/releases/tag/v0.1.346) 下载宿主对应架构的镜像和 SHA256 文件：
+从 [GitHub Releases](https://github.com/liandu2024/Open-Box/releases) 下载宿主对应架构的镜像和 SHA256 文件：
 
-- x86_64 / amd64：`open-box-v0.1.346-docker-linux-x64.tar.gz`
-- aarch64 / arm64：`open-box-v0.1.346-docker-linux-arm64.tar.gz`
+- x86_64 / amd64：`open-box-vX.Y.Z-docker-linux-x64.tar.gz`
+- aarch64 / arm64：`open-box-vX.Y.Z-docker-linux-arm64.tar.gz`
 
 ```sh
-# x64 示例；arm64 替换文件名中的 x64。
-sha256sum -c open-box-v0.1.346-docker-linux-x64.tar.gz.sha256
-docker load -i open-box-v0.1.346-docker-linux-x64.tar.gz
+# x64 示例。arm64 替换文件名中的 x64。
+VERSION=X.Y.Z
+sha256sum -c "open-box-v${VERSION}-docker-linux-x64.tar.gz.sha256" &&
+  docker load -i "open-box-v${VERSION}-docker-linux-x64.tar.gz"
 ```
 
-两种镜像均加载为 `open-box:0.1.346`；请按 Docker 宿主架构选择下载文件。
+两种镜像均加载为 `open-box:X.Y.Z`；请按 Docker 宿主架构选择下载文件。
 加载后可使用安装脚本、下面的 `docker run`，或 Compose 部署。
 
 ## docker run
@@ -70,18 +72,18 @@ docker network create -d macvlan -o parent=eth0 \
 sudo mkdir -p /opt/open-box-docker/etc /opt/open-box-docker/data
 docker run -d --pull never --name open-box --restart unless-stopped --stop-timeout 30 \
   --network open-box-lan --ip 192.168.1.2 \
-  --cap-add NET_ADMIN --cap-add NET_RAW --device /dev/net/tun:/dev/net/tun \
+  --security-opt no-new-privileges:true --cap-add NET_ADMIN --cap-add NET_RAW --device /dev/net/tun:/dev/net/tun \
   --sysctl net.ipv4.ip_forward=1 \
   --sysctl net.ipv4.conf.all.send_redirects=0 --sysctl net.ipv4.conf.default.send_redirects=0 \
   --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
   -e TZ=Asia/Shanghai -e OPENBOX_PANEL_PORT=3036 \
   -v /opt/open-box-docker/etc:/opt/open-box/etc \
-  -v /opt/open-box-docker/data:/opt/open-box/data open-box:0.1.346
+  -v /opt/open-box-docker/data:/opt/open-box/data "open-box:${VERSION}"
 docker exec open-box open-box password
 ```
 
 需要 ipvlan L2 时将网络创建命令里的 `-d macvlan` 换成 `-d ipvlan`。独立 LAN IP 无需 `-p` 映射面板端口。
-本例显式设置 3036；v0.1.346 的新装默认值也是 3036。已发布的 v0.1.325 镜像也支持显式设置此端口。
+本例显式设置 3036；新装默认值也是 3036。已发布的 v0.1.325 镜像也支持显式设置此端口。
 
 手动 `docker run` 或 Compose 创建的容器由各自方式管理。安装脚本只替换带有本安装目录标记的容器，避免覆盖同名的其他容器。
 
@@ -90,8 +92,8 @@ docker exec open-box open-box password
 构建机先生成同架构完整发布包，再用以下脚本封装。脚本校验安装包 SHA256、架构和 Go 核心完整性：
 
 ```sh
-sh scripts/build-docker.sh x64 .build-cache/releases/v0.1.346 open-box:0.1.346
-sh scripts/build-docker.sh arm64 .build-cache/releases/v0.1.346 open-box:0.1.346
+sh scripts/build-docker.sh x64 ".build-cache/releases/v${VERSION}" "open-box:${VERSION}"
+sh scripts/build-docker.sh arm64 ".build-cache/releases/v${VERSION}" "open-box:${VERSION}"
 ```
 
 可设置 `DOCKER_HOST=ssh://openbox-docker21` 在远程 Docker 测试机上构建。设备运行时不需要 Go 编译器或云端授权验证。
@@ -99,7 +101,7 @@ sh scripts/build-docker.sh arm64 .build-cache/releases/v0.1.346 open-box:0.1.346
 ## Compose 部署
 
 复制本目录的 `compose.yaml` 和 `.env.example` 到宿主上的独立目录，将 `.env.example` 改名为 `.env`。
-修改网卡、网段、主路由地址和容器地址。容器地址必须未占用且在 DHCP 分配池之外。
+将 `OPENBOX_IMAGE` 填成 `docker load` 输出的完整镜像名和标签（例如 `open-box:X.Y.Z`），再修改网卡、网段、主路由地址和容器地址。容器地址必须未占用且在 DHCP 分配池之外。
 
 ```sh
 docker compose config
@@ -107,10 +109,16 @@ docker compose up -d
 docker compose logs -f
 ```
 
-新装从另一台局域网设备访问 `http://<容器IP>:3036`。查看面板密码：
+新装从另一台局域网设备访问 `http://<容器IP>:3036`。在 Compose 目录运行以下命令查看面板密码状态。
 
 ```sh
 docker compose exec open-box open-box password
+```
+
+忘记密码时运行以下命令，按提示输入两次新密码。
+
+```sh
+docker compose exec open-box open-box password --reset
 ```
 
 在面板添加节点/订阅并启动内核。先让一台测试终端把 IPv4 网关及 DNS 改为容器 IP；
@@ -129,7 +137,7 @@ docker compose exec open-box open-box password
 
 ```sh
 sudo sh docker/install.sh
-sudo sh docker/install.sh --offline --image open-box:0.1.346
+sudo sh docker/install.sh --offline --image "open-box:${VERSION}"
 ```
 
 下载并校验新版镜像，使用 `docker load` 加载后，将 `.env` 的 `OPENBOX_IMAGE` 改为对应版本，保持两份卷并重建容器：

@@ -71,30 +71,49 @@ if (command !== 'docker') fail();
 if (args[0] === 'info') output(option('--format').includes('OSType') ? 'linux' : state.arch);
 if (args[0] === 'image' && args[1] === 'inspect') { if (!state.images[last]) fail(); output(args.includes('--format') ? state.images[last] : '[]') }
 if (args[0] === 'load') { state.images['open-box:0.1.325'] = state.arch; output('Loaded image: open-box:0.1.325') }
-if (args[0] === 'container' && args[1] === 'inspect') { if (!state.containers[last]) fail(); output('[]') }
+const lookup = id => Object.keys(state.containers).find(k => state.containers[k].id === id) || id;
+const interrupt = step => { if (state.interrupt === step) { delete state.interrupt; save(); process.kill(process.ppid,'SIGTERM') } };
+if (args[0] === 'container' && args[1] === 'ls') {
+ if (state.failLookup) fail();
+ if (args.includes('--filter')) {
+  const prefix = 'label=com.openbox.install-dir=';
+  const filter = option('--filter');
+  if (!filter.startsWith(prefix) || option('--format') !== '{{.Names}}') fail();
+  output(Object.entries(state.containers)
+    .filter(([,c]) => (c.running || args.includes('--all')) && c.labels['com.openbox.install-dir'] === filter.slice(prefix.length))
+    .map(([name]) => name).join('\\n'))
+ }
+ output(Object.entries(state.containers).map(([name,c]) => (c.id || name)+' '+name).join('\\n'))
+}
 if (args[0] === 'inspect') {
- const c = state.containers[last]; if (!c) fail(); const format = option('--format');
+ const name = lookup(last), c = state.containers[name]; if (!c || state.failInspect) fail(); const format = option('--format');
+ if (format.includes('NetworkSettings.Networks')) output('/'+name+' '+c.running+' '+c.network);
  if (format.includes('State.Running')) output(String(c.running));
  const key = format.match(/Labels "([^"]+)"/)[1]; output(c.labels[key] || '');
 }
 if (args[0] === 'network') {
  if (args[1] === 'inspect') { const n = state.networks[last]; if (!n) fail(); output(args.includes('--format') ? [n.driver,n.parent,n.subnet,n.gateway].join(' ') : '[]') }
  if (args[1] === 'create') { state.networks[last] = {driver:option('-d'),parent:option('-o').split('=')[1],subnet:option('--subnet'),gateway:option('--gateway')}; output('network-id') }
- if (args[1] === 'disconnect') { state.containers[last].network = ''; output('') }
- if (args[1] === 'connect') { const c = state.containers[last]; c.network = args.at(-2); c.ip = option('--ip'); output('') }
+ if (args[1] === 'disconnect') { state.containers[lookup(last)].network = ''; interrupt('disconnect'); output('') }
+ if (args[1] === 'connect') { const c = state.containers[lookup(last)]; c.network = args.at(-2); c.ip = option('--ip'); output('') }
 }
-if (args[0] === 'stop' || args[0] === 'start') { state.containers[last].running = args[0] === 'start'; output(last) }
-if (args[0] === 'rename') { state.containers[last] = state.containers[args[1]]; delete state.containers[args[1]]; output('') }
-if (args[0] === 'rm') { delete state.containers[last]; output(last) }
+if (args[0] === 'stop' || args[0] === 'start') { state.containers[lookup(last)].running = args[0] === 'start'; interrupt(args[0]); output(last) }
+if (args[0] === 'rename') { const name = lookup(args[1]); state.containers[last] = state.containers[name]; delete state.containers[name]; interrupt('rename'); output('') }
+if (args[0] === 'rm') { delete state.containers[lookup(last)]; output(last) }
 if (args[0] === 'run') {
  const labels = {}; for (let i=0;i<args.length;i++) if (args[i] === '--label') { const at=args[i+1].indexOf('='); labels[args[i+1].slice(0,at)] = args[i+1].slice(at+1) }
  const name = option('--name'); if (state.containers[name]) fail();
  // Stopped containers reserve their static IP until disconnected.
  if (Object.values(state.containers).some(c => c.network === option('--network') && c.ip === option('--ip'))) fail();
- state.containers[name] = { image:last, running:true, labels, network:option('--network'), ip:option('--ip'), args };
- output('container-id');
+ const id = require('node:crypto').randomBytes(32).toString('hex');
+ fs.writeFileSync(option('--cidfile'), id, {flag:'wx'});
+ state.containers[name] = { id, image:last, running:true, labels, network:option('--network'), ip:option('--ip'), args };
+ // docker/bin/entrypoint writes the port before checking TUN and starting the panel.
+ const port = args.find(a => a.startsWith('OPENBOX_PANEL_PORT=')).split('=')[1];
+ fs.writeFileSync(path.join(labels['com.openbox.install-dir'], 'data', 'panel-port'), port+'\\n');
+ interrupt('run'); output(id);
 }
-if (args[0] === 'exec') { const c = state.containers[args[1]]; if (!c || !c.running || state.failedImages.includes(c.image)) fail(); output('{"ok":true}') }
+if (args[0] === 'exec') { const c = state.containers[lookup(args[1])]; if (!c || !c.running || state.failedImages.includes(c.image)) fail(); output('{"ok":true}') }
 fail();
 `
 const setup = (t, { arch = 'amd64', offline = true } = {}) => {
@@ -113,6 +132,13 @@ const setup = (t, { arch = 'amd64', offline = true } = {}) => {
 const success = r => assert.equal(r.status, 0, r.stdout + r.stderr)
 const firstInstall = h => success(h.run(['--offline', '--image', 'open-box:local-test', '--ip', '192.168.1.2']))
 
+test('Compose requires a loaded release tag and limits privilege escalation', () => {
+  const compose = fs.readFileSync(path.join(repo, 'docker/compose.yaml'), 'utf8')
+  assert.match(compose, /image: \$\{OPENBOX_IMAGE:\?/)
+  assert.match(compose, /security_opt: \["no-new-privileges:true"\]/)
+  assert.match(fs.readFileSync(path.join(repo, 'docker/.env.example'), 'utf8'), /^OPENBOX_IMAGE=$/m)
+})
+
 test('fresh x64 and arm64 installs infer LAN settings, use 3036 and stay offline', t => {
   for (const arch of ['amd64', 'arm64']) {
     const h = setup(t, { arch }); firstInstall(h)
@@ -120,6 +146,7 @@ test('fresh x64 and arm64 installs infer LAN settings, use 3036 and stay offline
     assert.equal(c.ip, '192.168.1.2')
     assert.deepEqual(s.networks['open-box-lan'], { driver:'macvlan', parent:'eth0', subnet:'192.168.1.0/24', gateway:'192.168.1.1' })
     assert.ok(c.args.includes('OPENBOX_PANEL_PORT=3036'))
+    assert.equal(c.args[c.args.indexOf('--security-opt') + 1], 'no-new-privileges:true')
     assert.equal(c.args[c.args.indexOf('--pull') + 1], 'never')
     assert.ok(c.args.includes(`${h.dir}/data:/opt/open-box/data`))
     assert.equal(s.calls.filter(c => c[0] === 'curl').length, 0)
@@ -252,7 +279,7 @@ test('a failed fresh install removes its container, preserves data and allows re
   const failed = h.run(['--offline', '--image', 'open-box:bad', '--ip', '192.168.1.2'])
   assert.notEqual(failed.status, 0)
   assert.deepEqual(Object.keys(h.state().containers), [])
-  assert.ok(h.state().calls.some(c => c[0] === 'docker' && c[1] === 'rm' && c.includes('open-box')))
+  assert.ok(h.state().calls.some(c => c[0] === 'docker' && c[1] === 'rm' && /^[a-f0-9]{64}$/.test(c.at(-1))))
   assert.equal(fs.existsSync(path.join(h.dir, 'install.env')), false)
   assert.equal(fs.existsSync(path.join(h.dir, 'install.env.tmp')), false)
   assert.equal(fs.existsSync(path.join(h.dir, '.install.lock')), false)
@@ -294,13 +321,42 @@ test('a fresh install never removes or modifies a foreign container with the sam
   assert.equal(fs.existsSync(path.join(h.dir, '.install.lock')), false)
 })
 
+test('changing name and IP cannot run a second writer in the same Docker data directory', t => {
+  const h = setup(t)
+  const state = h.state()
+  state.containers.original = {
+    id:'a'.repeat(64), running:true, network:'open-box-lan', ip:'192.168.1.2',
+    labels:{'com.openbox.install-dir':h.dir},
+  }
+  state.containers.unrelated = {
+    id:'b'.repeat(64), running:true, network:'bridge', ip:'172.17.0.2',
+    labels:{'com.openbox.install-dir':h.dir + '-other'},
+  }
+  h.setState(state)
+  const args = ['--offline', '--image', 'open-box:local-test', '--ip', '192.168.1.3', '--name', 'new-name']
+  const result = h.run(args)
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /original/)
+  assert.deepEqual(h.state().containers, state.containers)
+  assert.ok(!h.state().calls.some(c => c[0] === 'docker' && ['stop','run','rm','rename'].includes(c[1])))
+  assert.equal(fs.existsSync(path.join(h.dir, 'install.env')), false)
+  assert.equal(fs.existsSync(path.join(h.dir, '.install.lock')), false)
+  // A stopped backup and a running installation in another directory are safe.
+  state.containers.original.running = false
+  h.setState(state)
+  success(h.run(args))
+  assert.equal(h.state().containers['new-name'].running, true)
+  assert.deepEqual(h.state().containers.original, state.containers.original)
+  assert.deepEqual(h.state().containers.unrelated, state.containers.unrelated)
+})
+
 test('a failed upgrade restores the old image, running/stopped state, IP and installer metadata', t => {
   for (const running of [true,false]) {
     const h = setup(t); firstInstall(h)
     const s = h.state(); s.containers['open-box'].running = running
     s.images['open-box:bad'] = 'amd64'; s.failedImages.push('open-box:bad'); h.setState(s)
     const before = fs.readFileSync(path.join(h.dir,'install.env'),'utf8')
-    const result = h.run(['--offline','--image','open-box:bad'])
+    const result = h.run(['--offline','--image','open-box:bad','--port','3037'])
     assert.notEqual(result.status,0)
     const c = h.state().containers['open-box']
     assert.equal(c.image,'open-box:local-test')
@@ -308,8 +364,24 @@ test('a failed upgrade restores the old image, running/stopped state, IP and ins
     assert.equal(c.network,'open-box-lan')
     assert.equal(c.ip,'192.168.1.2')
     assert.equal(fs.readFileSync(path.join(h.dir,'install.env'),'utf8'), before)
+    assert.equal(fs.readFileSync(path.join(h.dir,'data/panel-port'),'utf8'), '3036\n')
     assert.deepEqual(Object.keys(h.state().containers),['open-box'])
     assert.equal(fs.existsSync(path.join(h.dir,'.install.lock')), false)
+  }
+})
+
+test('an interrupted first start restores the previous volume port or its absence', t => {
+  for (const previous of [null, '2026\n']) {
+    const h = setup(t)
+    const port = path.join(h.dir, 'data/panel-port')
+    fs.mkdirSync(path.dirname(port), { recursive: true })
+    if (previous !== null) fs.writeFileSync(port, previous)
+    h.setState({...h.state(), interrupt:'run'})
+    const result = h.run(['--offline', '--image', 'open-box:local-test', '--ip', '192.168.1.2', '--port', '3037'])
+    assert.notEqual(result.status, 0)
+    assert.equal(h.state().interrupt, undefined, result.stderr)
+    assert.equal(fs.existsSync(port) ? fs.readFileSync(port, 'utf8') : null, previous)
+    assert.equal(fs.existsSync(path.join(h.dir, '.install.lock')), false)
   }
 })
 
@@ -338,4 +410,36 @@ test('panel port selection shares entrypoint and healthcheck defaults while pres
   assert.equal(readPort('').stdout,'2026')
   assert.equal(readPort('3037').stdout,'3037')
   for (const port of ['0','03036','65536','3036;echo unsafe','53','7853','7854','7891','9095']) assert.notEqual(readPort(port).status,0)
+})
+
+test('lock contender cannot remove the active installer temporary config', t => {
+  const h = setup(t)
+  const lock = path.join(h.dir, '.install.lock')
+  fs.mkdirSync(lock, { recursive: true })
+  const temp = path.join(h.dir, 'install.env.tmp')
+  fs.writeFileSync(temp, 'pending')
+  const result = h.run(['--offline', '--image', 'open-box:local-test', '--ip', '192.168.1.2'])
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /install.lock/)
+  assert.equal(fs.readFileSync(temp, 'utf8'), 'pending')
+  assert.ok(fs.existsSync(lock))
+})
+
+test('inspection errors and interrupts during a replacement never delete the incumbent or strand it offline', t => {
+  const h = setup(t)
+  firstInstall(h)
+  const before = h.state()
+  const config = fs.readFileSync(path.join(h.dir, 'install.env'), 'utf8')
+  for (const fault of [{failLookup:true}, {failInspect:true}, ...['stop','rename','disconnect','run'].map(interrupt => ({interrupt}))]) {
+    h.setState({...before, calls:[], ...fault})
+    const result = h.run(['--offline'])
+    assert.notEqual(result.status, 0, JSON.stringify(fault))
+    const current = h.state()
+    assert.equal(current.interrupt, undefined, result.stderr)
+    assert.deepEqual(current.containers, before.containers, JSON.stringify(fault))
+    const removals = current.calls.filter(c => c[0] === 'docker' && c[1] === 'rm')
+    assert.equal(removals.length, fault.interrupt === 'run' ? 1 : 0)
+    assert.equal(fs.readFileSync(path.join(h.dir, 'install.env'), 'utf8'), config)
+    assert.equal(fs.existsSync(path.join(h.dir, '.install.lock')), false)
+  }
 })

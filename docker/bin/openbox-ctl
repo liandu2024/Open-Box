@@ -21,7 +21,15 @@ stop() {
 start() {
  alive "$SUP" && return 0
  openbox_kernel_ready || return 1
- "$0" supervise </dev/null >>"$LOG" 2>&1 &
+ # The panel kills the entire control-command process group on timeout.
+ # Keep the long-lived supervisor and its children in a separate session.
+ if command -v setsid >/dev/null 2>&1; then
+  setsid "$0" supervise </dev/null >>"$LOG" 2>&1 &
+ elif command -v busybox >/dev/null 2>&1 && busybox setsid true >/dev/null 2>&1; then
+  busybox setsid "$0" supervise </dev/null >>"$LOG" 2>&1 &
+ else
+  "$0" supervise </dev/null >>"$LOG" 2>&1 &
+ fi
  printf '%s\n' "$!" > "$SUP"
  count=0
  while [ "$count" -lt 8 ]; do

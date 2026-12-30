@@ -8,7 +8,7 @@
 #   sh update.sh --mirror           # 内置镜像优先,全部失败后回退直连
 #   sh update.sh --mirror <前缀>     # 严格仅使用指定镜像前缀(不回退真实 GitHub 或内置镜像)
 #   sh update.sh --detach           # 派生一个后台子进程去真正执行升级,自己立即返回;
-#                                    # 输出被子进程重定向到 ${TMPDIR:-/tmp}/openbox-update.log。
+#                                    # 后台日志在 systemd 的 /run/openbox-update 或 OpenWrt 的 /tmp 下。
 #                                    # 供 LuCI 兜底页一键升级调用——rpcd 的 fs.exec 有超时,
 #                                    # 而升级要下载约 106MB,同步调用必然中途超时;详见下方
 #                                    # 自迁移小节的说明。可以和 --direct/--mirror 组合,
@@ -36,6 +36,7 @@
 #                                    # 页面侧对每个渠道各发起一次 fs.exec——rpcd 的
 #                                    # fs.exec 有超时,一次 exec 里探测全部渠道有拖到
 #                                    # 超时的风险,所以改成"一次 exec 只探测一个"。
+#   sh update.sh --expected-sha256 <64 位小写十六进制> # 在官方验签之外，额外核对完整安装包指纹
 #   sh update.sh --rollback --direct       # 从 GitHub 重新下载当前版本的上一个正式 Release 装回去
 #   sh update.sh --rollback --mirror <前缀> # 同上,安装包经镜像下载(GitHub API 仍先直连)
 #                                    # 本机不保留旧版备份,回退依赖能访问 GitHub;数据目录不动
@@ -72,7 +73,7 @@ ADOPTED_SOURCE=""
 # TMP_PARENT 在下面用 openbox_pick_tmp_parent 现挑(见那一段的说明),这里先留空
 TMP_PARENT=""
 # 升级要在安装目录所在分区暂存一份新的(两阶段换文件,新旧并存才能原子切换),纯 Go 版内置 sing-box/mihomo 双核装好的一份
-# 约 117MB,升级本身保留 180MB 可用空间即可。
+# 约 117MB，升级本身预留 180MB，数据库快照与回退临时文件另算。
 MIN_FREE_KB=$((180 * 1024))
 # 临时目录默认在持久化分区,这里只放下载下来的压缩包(内置双核完整包约 52MB,按需差异组件更小);
 # 解包目标不在这里(见下方 Important 3),所以这个阈值不需要覆盖解包后的体积。
@@ -87,8 +88,19 @@ MIN_TMP_DOWNLOAD_KB=$((70 * 1024))
 # write_status() 在这种情况下直接跳过,不产生任何文件 I/O。这保证了 --probe
 # (渠道选择器"一键检测"一次要连发 4 次)与参数解析出错这类高频/无关调用,不会
 # 覆盖掉真正一次升级正在写着的进度状态。
-STATUS_PATH="${TMPDIR:-/tmp}/openbox-update.status"
-CANCEL_FLAG="${TMPDIR:-/tmp}/openbox-update.cancel"
+# systemd 面板有 PrivateTmp，SSH 和面板必须使用同一个独立于服务生命周期的目录。
+# 升级旧单元时，原面板仍读 /tmp，保留旧路径并在启动新面板时同步进度。
+UPDATE_STATE_DIR="${TMPDIR:-/tmp}"
+UPDATE_RUNTIME_DIR=""
+if [ ! -r /etc/openwrt_release ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+  UPDATE_RUNTIME_DIR=/run/openbox-update
+  if [ "${OPENBOX_PANEL_SANDBOXED:-}" = 1 ] || [ "${OPENBOX_UPDATE_RUNTIME_STATE:-}" = 1 ] ||
+     grep -qx 'RuntimeDirectory=openbox-update' "${OPENBOX_INITD_DIR:-/etc/systemd/system}/openbox-panel.service" 2>/dev/null; then
+    UPDATE_STATE_DIR="$UPDATE_RUNTIME_DIR"
+  fi
+fi
+STATUS_PATH="$UPDATE_STATE_DIR/openbox-update.status"
+CANCEL_FLAG="$UPDATE_STATE_DIR/openbox-update.cancel"
 STATUS_PID=""
 STATUS_SOURCE=""
 STATUS_SOURCE_LABEL=""
@@ -469,7 +481,17 @@ drain_stdin() {
   return 0
 }
 
+ACTIVE_COPY_TMP_DIR=""
+cleanup_active_copy_tmp_dir() {
+  if [ -n "${ACTIVE_COPY_TMP_DIR:-}" ]; then
+    rm -f "$ACTIVE_COPY_TMP_DIR/file" 2>/dev/null || true
+    rmdir "$ACTIVE_COPY_TMP_DIR" 2>/dev/null || true
+    ACTIVE_COPY_TMP_DIR=""
+  fi
+}
+
 die() {
+  cleanup_active_copy_tmp_dir || true
   [ "${CORE_HELPERS_READY:-0}" != "1" ] || restore_core_if_suspended || true
   _die_msg="$*"
   if [ -n "${STATUS_ATTEMPTS:-}" ]; then
@@ -528,7 +550,15 @@ write_status() {
     echo "speed=$_ws_speed"
     echo "item=$_ws_item"
     echo "attempts=$_ws_attempts"
-  } > "$_ws_tmp" 2>/dev/null && mv -f "$_ws_tmp" "$STATUS_PATH" 2>/dev/null
+  } > "$_ws_tmp" 2>/dev/null && mv -f "$_ws_tmp" "$STATUS_PATH" 2>/dev/null || return 0
+  if [ -n "${UPDATE_RUNTIME_DIR:-}" ] && [ "$UPDATE_STATE_DIR" != "$UPDATE_RUNTIME_DIR" ]; then
+    # 仅首次从无 PrivateTmp 的旧单元过渡。提交阶段已不可取消，锁始终在 /run。
+    _ws_target="$UPDATE_RUNTIME_DIR/openbox-update.status"
+    cp "$STATUS_PATH" "$_ws_target.$$.tmp" && mv -f "$_ws_target.$$.tmp" "$_ws_target" || true
+    if [ "${OPENBOX_UPDATE_DISPATCHED:-0}" = 1 ] && [ -f "$UPDATE_LOG" ] && [ ! -L "$UPDATE_LOG" ]; then
+      tail -n 100 "$UPDATE_LOG" > "$UPDATE_RUNTIME_DIR/openbox-update.log" 2>/dev/null || true
+    fi
+  fi
   # /tmp 被下载顶满时这里会失败:状态没更新是小事,set -e 把 worker 无声杀掉才是大事
   return 0
 }
@@ -889,6 +919,124 @@ openbox_short_source_label() {
 }
 # ---- openbox-download-sources:end ----
 
+# ---- openbox-release-signature:start ----
+# 两份脚本独立运行，不从网络加载校验程序。用 sign-release-manifest.go --sync-public-key 同步。
+RELEASE_VERIFY_PUBLIC_KEY_HEX='14f575352f2799413e1ae71aa4bc349cc97ec17292342a1b6c7c0eb96d63a751'
+RELEASE_MANIFEST_NAME=open-box-release-manifest.json
+RELEASE_VERIFIER=""
+RELEASE_PANEL=""
+RELEASE_TAG=""
+
+# 首装没有可信的面板程序，只能使用宿主的 OpenSSL。升级只用已安装的面板。
+openbox_select_verifier() {
+  RELEASE_PANEL="${1:-}"
+  RELEASE_VERIFIER=""
+  if [ -z "$RELEASE_VERIFY_PUBLIC_KEY_HEX" ]; then
+    warn "开发脚本尚未配置官方发布公钥，仅可使用兼容校验。正式发布必须先配置公钥。"
+  elif [ -n "$RELEASE_PANEL" ] && [ -f "$INSTALL_ROOT/meta.json" ] &&
+       grep -Eq '"releaseVerifier"[[:space:]]*:[[:space:]]*"ed25519-v1"' "$INSTALL_ROOT/meta.json"; then
+    # 旧面板会把未知命令视为启动请求，不能用 --help 或试运行探测能力。
+    [ -x "$RELEASE_PANEL" ] || die "已安装的验签面板不可用，不能继续升级。"
+    RELEASE_VERIFIER=panel
+  elif command -v openssl >/dev/null 2>&1 && openssl pkeyutl -help 2>&1 | grep -q '[-]rawin'; then
+    RELEASE_VERIFIER=openssl
+  else
+    warn "本机没有支持 Ed25519 分离签名的面板或 OpenSSL 3，使用完整包兼容校验。"
+  fi
+}
+
+# 输入是签名工具生成的原始 JSON 和 64 字节 Ed25519 签名。验签失败不得回退到无签名安装。
+openbox_verify_manifest() {
+  _ovm_file=$1
+  _ovm_tag=$2
+  _ovm_asset=${3:-}
+  [ -s "$_ovm_file" ] && [ "$(openbox_file_size "$_ovm_file")" -le 1048576 ] || return 1
+  [ "$(openbox_file_size "$_ovm_file.sig")" = 64 ] || return 1
+  if [ "$RELEASE_VERIFIER" = panel ]; then
+    "$RELEASE_PANEL" verify-manifest --pubkey "$RELEASE_VERIFY_PUBLIC_KEY_HEX" \
+      --file "$_ovm_file" --sig "$_ovm_file.sig" --version "$_ovm_tag" --asset "$_ovm_asset"
+    return $?
+  fi
+  [ "$RELEASE_VERIFIER" = openssl ] || return 1
+  # Ed25519 SubjectPublicKeyInfo DER 前缀 + 原始公钥。BusyBox 不一定有 xxd。
+  _ovm_oct=$(LC_ALL=C awk -v key="$RELEASE_VERIFY_PUBLIC_KEY_HEX" 'BEGIN {
+    if (length(key)!=64 || key ~ /[^a-fA-F0-9]/) exit 1
+    hex="0123456789abcdef"; key="302a300506032b6570032100" tolower(key)
+    for (i=1;i<=length(key);i+=2)
+      printf "\\0%03o", (index(hex,substr(key,i,1))-1)*16+index(hex,substr(key,i+1,1))-1
+  }') || return 1
+  printf '%b' "$_ovm_oct" > "$TMP_DL/release-public.der" || return 1
+  openssl pkeyutl -verify -pubin -inkey "$TMP_DL/release-public.der" -keyform DER \
+    -rawin -in "$_ovm_file" -sigfile "$_ovm_file.sig" >/dev/null 2>&1 || return 1
+  # 只解析已验签的固定格式：一行头部，每个附件一行。拒绝缺失和重复名称。
+  LC_ALL=C awk -F '"' -v tag="$_ovm_tag" -v name="$_ovm_asset" '
+    NR==1 {
+      if ($0 !~ /^\{"schema":1,"version":"v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?","publishedAt":[1-9][0-9]*,"assets":\[$/ ||
+          (tag!="" && tag!=$6)) exit 1
+      version=$6; next
+    }
+    $0=="]}" { end=NR; next }
+    {
+      if ($0 !~ /^\{"name":"[A-Za-z0-9][A-Za-z0-9._+-]*","size":[1-9][0-9]*,"sha256":"[a-f0-9]+"\},?$/ ||
+          length($10)!=64 || seen[$4]++) exit 1
+      if (name==$4) record=$10 " " substr($7,2,length($7)-2)
+    }
+    END {
+      if (end!=NR || NR<3 || version=="" || (name!="" && record=="")) exit 1
+      print (name=="" ? version : record)
+    }' "$_ovm_file"
+}
+
+openbox_load_release() {
+  [ -n "$RELEASE_VERIFIER" ] || return 0
+  RELEASE_MANIFEST="$TMP_DL/$RELEASE_MANIFEST_NAME"
+  if [ -n "${3:-}" ]; then
+    cp "$3/$RELEASE_MANIFEST_NAME" "$RELEASE_MANIFEST" &&
+      cp "$3/$RELEASE_MANIFEST_NAME.sig" "$RELEASE_MANIFEST.sig" || return 1
+    RELEASE_TAG=$(openbox_verify_manifest "$RELEASE_MANIFEST" "$2") || return 1
+    return 0
+  fi
+  for _olr_url in $(openbox_download_sources "$1/$RELEASE_MANIFEST_NAME" | awk '{print $2}'); do
+    rm -f "$RELEASE_MANIFEST" "$RELEASE_MANIFEST.sig"
+    fetch_to_file_probe "$_olr_url" "$RELEASE_MANIFEST" || { [ "$?" != 60 ] || return 1; continue; }
+    fetch_to_file_probe "$_olr_url.sig" "$RELEASE_MANIFEST.sig" || { [ "$?" != 60 ] || return 1; continue; }
+    RELEASE_TAG=$(openbox_verify_manifest "$RELEASE_MANIFEST" "$2") && return 0
+  done
+  return 1
+}
+
+openbox_release_asset() {
+  _ora_record=$(openbox_verify_manifest "$RELEASE_MANIFEST" "$RELEASE_TAG" "$1") || return 1
+  [ "${_ora_record#* }" = "$(openbox_file_size "$2")" ] &&
+    [ "${_ora_record%% *}" = "$(openbox_sha256 "$2")" ]
+}
+
+# 旧版和无验签工具的首装仅接受独立指纹、GitHub 直连或两个不同镜像的相同摘要。
+openbox_confirm_digest() {
+  if [ -n "${EXPECTED_SHA256:-}" ]; then
+    [ "$2" = "$EXPECTED_SHA256" ]
+    return $?
+  fi
+  [ -z "$RELEASE_VERIFIER" ] || return 0
+  [ "$CHANNEL" = direct ] && return 0
+  [ "${TRUSTED_FROM_DIRECT:-0}" = 1 ] && return 0
+  [ "$CHANNEL" = auto ] && [ "$TRUSTED_DIRECT_BROKEN" = 0 ] && return 0
+  _ocd_first=""
+  for _ocd_url in $(openbox_download_sources "$1" | awk '{print $2}'); do
+    [ "$_ocd_url" != "$1" ] || continue
+    _ocd_host=${_ocd_url#*://}
+    _ocd_host=${_ocd_host%%/*}
+    [ "$_ocd_host" != "$_ocd_first" ] || continue
+    fetch_to_file_probe "$_ocd_url" "$TMP_DL/.digest" || { [ "$?" != 60 ] || return 1; continue; }
+    valid_sha_file "$TMP_DL/.digest" || continue
+    [ "$(awk 'NR==1 { print tolower($1) }' "$TMP_DL/.digest")" = "$2" ] || return 1
+    [ -z "$_ocd_first" ] || return 0
+    _ocd_first="$_ocd_host"
+  done
+  return 1
+}
+# ---- openbox-release-signature:end ----
+
 # 下载和校验沿用当前可用网络：FakeIP 应答和代理出网依赖正在运行的内核，
 # 不能在获取脚本或升级包之前停掉它。只在全部校验通过、进入替换阶段时停服务。
 # 旧升级入口可能已经停核再接力到本脚本，保留恢复逻辑以兼容这种入口。
@@ -1058,6 +1206,7 @@ valid_trusted_file() {
 # TRUSTED_DIRECT_BROKEN=1 后轮询内置镜像并严格校验格式;curl 60(缺 CA 证书)立即报错
 TRUSTED_DIRECT_BROKEN=0
 fetch_to_file_trusted() {
+  TRUSTED_FROM_DIRECT=0
   _ftt_url="$1"
   _ftt_out="$2"
   _ftt_kind="${3:-}"
@@ -1119,6 +1268,7 @@ fetch_to_file_trusted() {
       die "HTTPS 证书校验失败(curl 退出码 60，缺少 CA 证书或系统时间异常)。请先安装 ca-bundle / ca-certificates 或校准系统时间后重试。"
     fi
     if [ "$_ftt_rc" = "0" ] && valid_trusted_file "$_ftt_out" "$_ftt_kind"; then
+      [ "$_ftt_src" != direct ] || TRUSTED_FROM_DIRECT=1
       return 0
     fi
     [ "$_ftt_src" = "direct" ] && TRUSTED_DIRECT_BROKEN=1
@@ -1652,6 +1802,17 @@ ROLLBACK_MODE=0
 # 面板说最新 v0.1.56,镜像给的却是缓存的 v0.1.55 包,校验文件也是同一份缓存,校验照过。
 # 没传的话自己直连 GitHub 探一次 tag,探不到再退回稳定资产名。
 EXPECT_VERSION="${OPENBOX_UPDATE_EXPECT:-}"
+EXPECTED_SHA256=""
+set_expected_sha256() {
+  [ -z "$EXPECTED_SHA256" ] || die "--expected-sha256 只能指定一次。"
+  [ "${#1}" = 64 ] || die "--expected-sha256 需要 64 位小写十六进制摘要。"
+  case "$1" in *[!0123456789abcdef]*) die "--expected-sha256 需要 64 位小写十六进制摘要。" ;; esac
+  EXPECTED_SHA256=$1
+}
+if [ "$_probe_or_cancel_scan" != 1 ] && [ "${OPENBOX_UPDATE_DISPATCHED:-0}" = 1 ] &&
+   [ -n "${OPENBOX_UPDATE_EXPECTED_SHA256:-}" ]; then
+  set_expected_sha256 "$OPENBOX_UPDATE_EXPECTED_SHA256"
+fi
 # CHANNEL_OVERRIDE/CLI_MIRROR_PREFIX 的初始值优先从环境变量读回——这是 --detach
 # 派生后台子进程时,父进程把自己已经解析好的路线选择传给子进程的方式(实际赋值
 # 见下方 --detach 小节真正派生子进程的那一行)。子进程重新执行的是同一份脚本、
@@ -1697,6 +1858,7 @@ CANCEL_MODE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --detach)
+      [ "$ROLLBACK_MODE" = "0" ] || die "--rollback 不能与 --detach 同时使用。"
       [ -z "$PROBE_CHANNEL" ] || die "--detach 不能与 --probe 同时使用。"
       [ "$CANCEL_MODE" = "0" ] || die "--detach 不能与 --cancel 同时使用。"
       DETACH=1
@@ -1711,6 +1873,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --cancel)
+      [ "$ROLLBACK_MODE" = "0" ] || die "--rollback 不能与 --cancel 同时使用。"
       [ "$DETACH" = "0" ] || die "--cancel 不能与 --detach 同时使用。"
       [ -z "$CHANNEL_OVERRIDE" ] || die "--cancel 不能与 --direct/--mirror 同时使用。"
       [ -z "$PROBE_CHANNEL" ] || die "--cancel 不能与 --probe 同时使用。"
@@ -1747,17 +1910,30 @@ while [ $# -gt 0 ]; do
         esac
       fi
       ;;
+    --expected-sha256|--expected-sha256=*)
+      [ "$_probe_or_cancel_scan" != 1 ] || die "--expected-sha256 不能与 --probe 或 --cancel 同时使用。"
+      case "$1" in
+        --expected-sha256)
+          [ $# -ge 2 ] || die "--expected-sha256 需要 64 位小写十六进制摘要。"
+          shift
+          set_expected_sha256 "$1" ;;
+        *) set_expected_sha256 "${1#*=}" ;;
+      esac
+      shift
+      ;;
     --expect)
       shift
       [ $# -ge 1 ] || die "--expect 需要一个参数:期望升级到的版本 tag(例如 --expect v0.1.56)。"
       EXPECT_VERSION="$1"
       case "$EXPECT_VERSION" in
+        --*) die "--expect 后需要版本 tag，不能是另一个选项。" ;;
         '') die "--expect 的值不能为空。" ;;
         *[!A-Za-z0-9._-]*) die "--expect 的值包含非法字符(只允许字母、数字、. _ -):$EXPECT_VERSION" ;;
       esac
       shift
       ;;
     --probe)
+      [ "$ROLLBACK_MODE" = "0" ] || die "--rollback 不能与 --probe 同时使用。"
       [ "$DETACH" = "0" ] || die "--probe 不能与 --detach 同时使用。"
       [ -z "$CHANNEL_OVERRIDE" ] || die "--probe 不能与 --direct/--mirror 同时使用。"
       [ "$CANCEL_MODE" = "0" ] || die "--probe 不能与 --cancel 同时使用。"
@@ -1765,6 +1941,7 @@ while [ $# -gt 0 ]; do
       [ $# -ge 1 ] || die "--probe 需要一个参数:direct 或镜像前缀(例如:--probe direct、--probe https://ghfast.top)。"
       PROBE_CHANNEL="$1"
       case "$PROBE_CHANNEL" in
+        --*) die "--probe 后需要渠道，不能是另一个选项。" ;;
         '') die "--probe 的值不能为空。" ;;
         direct) ;;
         *[!A-Za-z0-9._:/-]*) die "--probe 的值包含非法字符(只允许字母、数字、. _ : / -):$PROBE_CHANNEL" ;;
@@ -1772,7 +1949,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     *)
-      die "未知参数:$1(可用参数:--detach、--rollback、--direct、--mirror [前缀]、--probe <渠道>、--cancel)"
+      die "未知参数:$1(可用参数:--detach、--rollback、--expect <版本>、--expected-sha256 <完整包摘要>、--direct、--mirror [前缀]、--probe <渠道>、--cancel)"
       ;;
   esac
 done
@@ -1907,6 +2084,117 @@ if [ "$CANCEL_MODE" = "1" ]; then
   esac
 fi
 
+# 先写私有文件，再用一个硬链接原子发布 PID。空目录（旧脚本中断）
+# 没有持锁人。竞争者无权写状态，也不能递归删除别人刚取得的锁。
+UPDATE_LOCK="${UPDATE_RUNTIME_DIR:-$UPDATE_STATE_DIR}/openbox-update.status.lock"
+release_update_lock() {
+  if [ "$(cat "$UPDATE_LOCK/pid" 2>/dev/null || true)" = "$$" ]; then
+    rm -f "$UPDATE_LOCK/pid" 2>/dev/null || true
+  fi
+  rm -f "$UPDATE_LOCK/.pid.$$" 2>/dev/null || true
+  rmdir "$UPDATE_LOCK" 2>/dev/null || true
+  # 通过 exec 从尚未迁移到 /run 的旧脚本接力，旧锁也属于当前 PID。
+  if [ -n "${UPDATE_RUNTIME_DIR:-}" ] && [ "$UPDATE_STATE_DIR" != "$UPDATE_RUNTIME_DIR" ] &&
+     [ "$(cat "$STATUS_PATH.lock/pid" 2>/dev/null || true)" = "$$" ]; then
+    rm -f "$STATUS_PATH.lock/pid" 2>/dev/null || true
+    rmdir "$STATUS_PATH.lock" 2>/dev/null || true
+  fi
+  STATUS_PID=""
+}
+claim_update_lock() {
+  if [ -n "${UPDATE_RUNTIME_DIR:-}" ]; then
+    (umask 077; mkdir -p "$UPDATE_RUNTIME_DIR") || die "无法创建 systemd 更新状态目录。"
+    if [ "$UPDATE_STATE_DIR" != "$UPDATE_RUNTIME_DIR" ]; then
+      _legacy_pid=$(cat "$STATUS_PATH.lock/pid" 2>/dev/null || true)
+      case "$_legacy_pid" in
+        ""|*[!0-9]*|0|"$$"|"${OPENBOX_DISPATCH_OWNER:-}") ;;
+        *) if kill -0 "$_legacy_pid" 2>/dev/null; then die "已有旧版更新在进行中(pid $_legacy_pid)。"; fi ;;
+      esac
+    fi
+  fi
+  _candidate="$UPDATE_LOCK/.pid.$$"
+  if [ "${OPENBOX_UPDATE_SYSTEMD_HANDOFF:-0}" = 1 ]; then
+    unset OPENBOX_UPDATE_SYSTEMD_HANDOFF
+    # systemd 的子服务与派发进程同时存活。只接手本次派发的锁，
+    # 以原子替换避免两次更新在释放/重取锁之间相互覆盖。
+    [ -n "${OPENBOX_DISPATCH_OWNER:-}" ] &&
+      [ "$(cat "$UPDATE_LOCK/pid" 2>/dev/null || true)" = "$OPENBOX_DISPATCH_OWNER" ] &&
+      printf '%s\n' "$$" > "$_candidate" && mv -f "$_candidate" "$UPDATE_LOCK/pid" ||
+      die "无法接手本次更新锁。"
+    return 0
+  fi
+  for _try in 1 2 3; do
+    mkdir -p "$UPDATE_LOCK" 2>/dev/null || break
+    printf '%s\n' "$$" > "$_candidate" 2>/dev/null || continue
+    if ln "$_candidate" "$UPDATE_LOCK/pid" 2>/dev/null; then
+      rm -f "$_candidate"
+      return 0
+    fi
+    _owner=$(cat "$UPDATE_LOCK/pid" 2>/dev/null) || continue
+    case "$_owner" in
+      "$$") rm -f "$_candidate"; return 0 ;; # exec 接力，进程不变
+      ""|*[!0-9]*|0) _owner= ;;
+      *)
+        if kill -0 "$_owner" 2>/dev/null; then
+          if [ "$_owner" = "${OPENBOX_DISPATCH_OWNER:-}" ]; then sleep 1; continue; fi
+          die "已有一次更新在进行中(pid $_owner),请等它结束或先取消。"
+        fi ;;
+    esac
+    # 同一个过期 PID 只允许一个竞争者处理，取得清理权后再核对一次。
+    _reap="$UPDATE_LOCK/reap.${_owner:-empty}"
+    if ln "$_candidate" "$_reap" 2>/dev/null; then
+      if _current=$(cat "$UPDATE_LOCK/pid" 2>/dev/null); then
+        case "$_current" in ""|*[!0-9]*|0) _current= ;; esac
+        if [ "$_current" = "$_owner" ]; then rm -f "$UPDATE_LOCK/pid"; fi
+      fi
+      rm -f "$_reap"
+    else
+      _reaper=$(cat "$_reap" 2>/dev/null || true)
+      if [ -n "$_reaper" ] && ! kill -0 "$_reaper" 2>/dev/null; then rm -f "$_reap"; fi
+    fi
+  done
+  die "无法取得更新锁 ${UPDATE_LOCK}。"
+}
+
+# PID 1 在自己的挂载命名空间中启动服务。调用者可能在私有 /tmp 中，
+# 路径也可能是相对路径，先把正在执行的脚本复制到双方可见的运行目录。
+dispatch_systemd_update() {
+  _sd_worker=$(mktemp "$UPDATE_RUNTIME_DIR/worker.XXXXXXXX") || return 1
+  cat "$0" > "$_sd_worker" || { rm -f "$_sd_worker"; return 1; }
+  _sd_refreshed=1
+  if [ "${OPENBOX_UPDATE_RELOCATED:-0}" = 1 ]; then _sd_refreshed="${OPENBOX_UPDATE_REFRESHED:-0}"; fi
+  set -- --collect --quiet --property=Type=exec --property=WorkingDirectory=/ --description="Open-Box update" \
+    "--setenv=PATH=$PATH" "--setenv=OPENBOX_DISPATCH_OWNER=$$" \
+    "--setenv=OPENBOX_UPDATE_CHANNEL_OVERRIDE=$CHANNEL_OVERRIDE" "--setenv=OPENBOX_UPDATE_MIRROR_PREFIX=$CLI_MIRROR_PREFIX" \
+    "--setenv=OPENBOX_UPDATE_EXPECT=$EXPECT_VERSION" "--setenv=OPENBOX_UPDATE_EXPECTED_SHA256=$EXPECTED_SHA256" \
+    --setenv=OPENBOX_UPDATE_DISPATCHED=1 --setenv=OPENBOX_UPDATE_SYSTEMD_HANDOFF=1 \
+    --setenv=OPENBOX_UPDATE_RELOCATED=1 "--setenv=OPENBOX_UPDATE_REFRESHED=$_sd_refreshed" \
+    "--setenv=OPENBOX_DL_CONNECT_SECS=${OPENBOX_DL_CONNECT_SECS:-15}" "--setenv=OPENBOX_DL_LOW_SECS=${OPENBOX_DL_LOW_SECS:-20}" \
+    "--setenv=OPENBOX_DL_MIN_SPEED=${OPENBOX_DL_MIN_SPEED:-30720}" "--setenv=OPENBOX_UPDATE_HEALTH_WAIT=${OPENBOX_UPDATE_HEALTH_WAIT:-90}"
+  if [ "$UPDATE_STATE_DIR" = "$UPDATE_RUNTIME_DIR" ]; then
+    set -- "$@" --setenv=OPENBOX_UPDATE_RUNTIME_STATE=1
+  else
+    # 旧单元还在宿主 /tmp 轮询。私有 TMPDIR 和面板沙箱标记不能带给服务。
+    set -- "$@" "--setenv=TMPDIR=$UPDATE_STATE_DIR"
+  fi
+  case "${OPENBOX_TMPDIR:-}" in
+    /tmp|/tmp/*|/var/tmp|/var/tmp/*) ;;
+    /*) set -- "$@" "--setenv=OPENBOX_TMPDIR=$OPENBOX_TMPDIR" ;;
+  esac
+  # 不用 --wait。systemd-run 只等启动，worker 会在进入预检时接管锁。
+  if systemd-run "$@" /bin/sh -c 'exec /bin/sh "$1" >"$2" 2>&1 </dev/null' sh "$_sd_worker" "$UPDATE_LOG"; then
+    _sd_wait=0
+    while [ "$(cat "$UPDATE_LOCK/pid" 2>/dev/null || true)" = "$$" ] && [ "$_sd_wait" -lt 50 ]; do
+      sleep 0.1
+      _sd_wait=$((_sd_wait + 1))
+    done
+  fi
+  # 快速完成的 worker 可能已经写完终态并释放锁，不得再覆盖其日志或状态。
+  [ "$(cat "$UPDATE_LOCK/pid" 2>/dev/null || true)" = "$$" ] || return 0
+  rm -f "$_sd_worker"
+  return 1
+}
+
 # ---------- --detach:派生后台子进程,自己立即返回 ----------
 # LuCI 一键升级通过 rpcd 的 fs.exec 调用本脚本;fs.exec 是同步等待且有超时的,
 # 升级却要下载约 106MB,同步跑必然中途被杀。所以 --detach 分支只做一件事:再拉起
@@ -1923,8 +2211,11 @@ fi
 # 并让第二层子进程在派发脚本退出后继续运行;有 nohup 再套一层,连 nohup 都没有的固件
 # (#406)直接起。这样不会因为 rpcd 的 fs.exec 请求结束而在下载中途直接失败;状态文件
 # 仍由真正的 worker 写入,页面继续按原逻辑轮询。
-UPDATE_LOG="${TMPDIR:-/tmp}/openbox-update.log"
+UPDATE_LOG="$UPDATE_STATE_DIR/openbox-update.log"
 if [ "$DETACH" = "1" ]; then
+  trap release_update_lock EXIT
+  claim_update_lock
+  export OPENBOX_DISPATCH_OWNER=$$
   # 先在派发进程里同步截断日志,而不是指望子进程的重定向去截断:fs.exec 一返回,
   # LuCI 就可能立刻开始轮询日志,子进程真正被调度、打开重定向目标之间存在极小的
   # 时间窗口,截断动作若晚了,轮询有概率读到上一次运行残留的旧日志内容
@@ -1944,13 +2235,6 @@ if [ "$DETACH" = "1" ]; then
   : > "$UPDATE_LOG" 2>/dev/null || true
   { echo "stage=starting"; } > "$STATUS_PATH" 2>/dev/null || true
   rm -f "$CANCEL_FLAG" 2>/dev/null || true
-  # systemd(Debian / Ubuntu)先挪出调用者的 cgroup:setsid 只换会话、不换 cgroup。面板点「升级」(还有定时
-  # 自动升级)时派发进程在 openbox-panel.service 的 cgroup 里,worker 跟着也在;下面「停止服务」停面板时
-  # systemd 按 cgroup 整个杀(单元没写 KillMode,默认 control-group),worker 一起没了、文件一个没换,面板也
-  # 停着(2026-09-29 用户的 Ubuntu 服务器 v0.1.263 → 264 就停在「停止服务... Terminated」)。
-  # systemd-run --scope 在本进程里 exec,环境变量、日志重定向原样带过去,只是换进一个自己的临时 scope。
-  # 不给固定单元名:上次失败留下的同名 scope 会让这次报 unit already exists。先空跑一次确认能用,不能用
-  # 再退回 setsid——不能拿 worker 的退出码判断,worker 升级失败也是非 0,退回去就成了升两次
   # OpenWrt 同理(#375):procd 把每个服务实例放进自己的 cgroup(/sys/fs/cgroup/services/<服务>/<实例>),从面板
   # 发起时派发进程和 worker 都在面板那一组里。2026-09 下旬起的 procd(OpenWrt SNAPSHOT;instance_free →
   # instance_remove_cgroup)停服务时先把组里剩下的进程全杀掉再删目录,下面「停止服务」停面板时 worker、正在跑的
@@ -1962,23 +2246,27 @@ if [ "$DETACH" = "1" ]; then
     echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null \
       || warn "没能把升级进程挪出 $(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null),较新的 procd 停面板时可能把它一起结束;遇到请 SSH 登录后运行 open-box update"
   fi
-  if [ ! -r /etc/openwrt_release ] && [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1 \
-    && systemd-run --scope --quiet true >/dev/null 2>&1; then
-    OPENBOX_UPDATE_CHANNEL_OVERRIDE="$CHANNEL_OVERRIDE" OPENBOX_UPDATE_MIRROR_PREFIX="$CLI_MIRROR_PREFIX" OPENBOX_UPDATE_EXPECT="$EXPECT_VERSION" OPENBOX_UPDATE_DISPATCHED=1 \
-      systemd-run --scope --quiet --description="Open-Box update" setsid sh "$0" >"$UPDATE_LOG" 2>&1 </dev/null &
-  elif [ ! -r /etc/openwrt_release ] && grep -q 'openbox-panel\.service' /proc/self/cgroup 2>/dev/null; then
-    # 挪不出面板的 cgroup(没有 systemd-run、容器里建不了 scope……):退回 setsid 的话 worker 还在面板服务里,
-    # 下面「停止服务」停面板时会被一起结束,文件一个没换、面板也停着(审查第九项)。宁可不升,让用户在 SSH 里跑
-    { echo "stage=failed"; echo "message=没法把升级进程挪出面板服务(systemd-run --scope 不可用),请 SSH 登录后运行 open-box update"; } > "$STATUS_PATH" 2>/dev/null || true
-    die "没法把升级进程挪出面板服务(systemd-run --scope 不可用),在面板里升级会在停面板时被一起结束。请 SSH 登录后运行:open-box update"
+  if [ -n "$UPDATE_RUNTIME_DIR" ] && command -v systemd-run >/dev/null 2>&1; then
+    _sd_failed=0
+    dispatch_systemd_update || _sd_failed=1
+    # 只删除本次 exec 自迁移产生的临时副本，原始安装脚本始终保留。
+    case "$0" in */.openbox-update."$$".sh) rm -f -- "$0" ;; esac
+    if [ "$_sd_failed" = 1 ]; then
+      STATUS_PID=$$
+      die "无法在独立 systemd 服务中启动升级，请 SSH 登录后运行 open-box update。"
+    fi
+  elif [ "${OPENBOX_PANEL_SANDBOXED:-}" = 1 ] ||
+       { [ ! -r /etc/openwrt_release ] && grep -q 'openbox-panel\.service' /proc/self/cgroup 2>/dev/null; }; then
+    STATUS_PID=$$
+    die "独立 systemd 服务不可用，在面板里升级会在停面板时被一起结束。请 SSH 登录后运行 open-box update。"
   elif command -v setsid >/dev/null 2>&1; then
     # 套一层子壳 ( … & ):worker 直接挂在派发进程底下时,rpcd 的 fs.exec 一直不回话,LuCI 那条请求只能等到超时
     # (GitHub #469 查清的,open-box 命令行 cmd_start_detach 有说明);套上以后派发完立刻返回
-    ( OPENBOX_UPDATE_CHANNEL_OVERRIDE="$CHANNEL_OVERRIDE" OPENBOX_UPDATE_MIRROR_PREFIX="$CLI_MIRROR_PREFIX" OPENBOX_UPDATE_EXPECT="$EXPECT_VERSION" OPENBOX_UPDATE_DISPATCHED=1 \
+    ( OPENBOX_UPDATE_CHANNEL_OVERRIDE="$CHANNEL_OVERRIDE" OPENBOX_UPDATE_MIRROR_PREFIX="$CLI_MIRROR_PREFIX" OPENBOX_UPDATE_EXPECT="$EXPECT_VERSION" OPENBOX_UPDATE_EXPECTED_SHA256="$EXPECTED_SHA256" OPENBOX_UPDATE_DISPATCHED=1 \
       setsid sh "$0" >"$UPDATE_LOG" 2>&1 </dev/null & )
   elif command -v busybox >/dev/null 2>&1 && busybox setsid true >/dev/null 2>&1; then
     # BusyBox 常见的编译方式是保留 applet、但不创建 /usr/bin/setsid 链接。
-    ( OPENBOX_UPDATE_CHANNEL_OVERRIDE="$CHANNEL_OVERRIDE" OPENBOX_UPDATE_MIRROR_PREFIX="$CLI_MIRROR_PREFIX" OPENBOX_UPDATE_EXPECT="$EXPECT_VERSION" OPENBOX_UPDATE_DISPATCHED=1 \
+    ( OPENBOX_UPDATE_CHANNEL_OVERRIDE="$CHANNEL_OVERRIDE" OPENBOX_UPDATE_MIRROR_PREFIX="$CLI_MIRROR_PREFIX" OPENBOX_UPDATE_EXPECT="$EXPECT_VERSION" OPENBOX_UPDATE_EXPECTED_SHA256="$EXPECTED_SHA256" OPENBOX_UPDATE_DISPATCHED=1 \
       busybox setsid sh "$0" >"$UPDATE_LOG" 2>&1 </dev/null & )
   else
     # 没有 setsid 的极简固件:双重 fork,避免把 worker 留在 fs.exec 的前台会话里。两层 subshell 都忽略
@@ -1992,7 +2280,7 @@ if [ "$DETACH" = "1" ]; then
       (
         trap '' HUP INT TERM
         # shellcheck disable=SC2086
-        OPENBOX_UPDATE_CHANNEL_OVERRIDE="$CHANNEL_OVERRIDE" OPENBOX_UPDATE_MIRROR_PREFIX="$CLI_MIRROR_PREFIX" OPENBOX_UPDATE_EXPECT="$EXPECT_VERSION" OPENBOX_UPDATE_DISPATCHED=1 \
+        OPENBOX_UPDATE_CHANNEL_OVERRIDE="$CHANNEL_OVERRIDE" OPENBOX_UPDATE_MIRROR_PREFIX="$CLI_MIRROR_PREFIX" OPENBOX_UPDATE_EXPECT="$EXPECT_VERSION" OPENBOX_UPDATE_EXPECTED_SHA256="$EXPECTED_SHA256" OPENBOX_UPDATE_DISPATCHED=1 \
           $_ob_nohup sh "$0" >"$UPDATE_LOG" 2>&1 </dev/null &
       ) >/dev/null 2>&1 &
     ) >/dev/null 2>&1 &
@@ -2032,11 +2320,88 @@ detect_platform() {
 
 # 持久化升级事务恢复（防止换组件途中强杀/断电后重试误删唯一 .old 或命中同版本分支提前退出）
 UPGRADE_TX="$INSTALL_ROOT/.update-tx"
+UPGRADE_DB_FILES="openbox.sqlite openbox.sqlite-wal openbox.sqlite-shm openbox.sqlite-journal"
+# 备份与恢复都先写同目录临时文件。短写不能损坏已有的可用副本。
+copy_upgrade_file() {
+  _cu_dir=$(make_tmp_dir "$2.tmp") || return 1
+  ACTIVE_COPY_TMP_DIR="$_cu_dir"
+  _cu_ok=1
+  if cp -p "$1" "$_cu_dir/file" && mv -f "$_cu_dir/file" "$2"; then
+    _cu_ok=0
+  else
+    rm -f "$_cu_dir/file" 2>/dev/null || true
+  fi
+  rmdir "$_cu_dir" 2>/dev/null || true
+  ACTIVE_COPY_TMP_DIR=""
+  return "$_cu_ok"
+}
+# 旧面板已停止。只备份 SQLite 的固定文件集，记录原本不存在的边车文件，
+# 避免回退时用新版留下的 WAL 重放到旧数据库。其他用户数据始终留在原位。
+snapshot_upgrade_database() {
+  _db_backup="$UPGRADE_TX/data-backup"
+  (umask 077; mkdir "$_db_backup") || return 1
+  for _db_name in $UPGRADE_DB_FILES; do
+    _db_src="$INSTALL_ROOT/data/$_db_name"
+    [ ! -L "$_db_src" ] || return 1
+    _db_hash=absent
+    if [ -e "$_db_src" ]; then
+      [ -f "$_db_src" ] || return 1
+      copy_upgrade_file "$_db_src" "$_db_backup/$_db_name" || return 1
+      chmod 600 "$_db_backup/$_db_name" || return 1
+      _db_hash=$(openbox_sha256 "$_db_backup/$_db_name") || return 1
+      [ "${#_db_hash}" = 64 ] && [ "$_db_hash" = "$(openbox_sha256 "$_db_src")" ] || return 1
+    fi
+    printf '%s %s\n' "$_db_name" "$_db_hash" >> "$UPGRADE_TX/sqlite-snapshot" || return 1
+  done
+}
+
+restore_upgrade_database() {
+  _db_backup="$UPGRADE_TX/data-backup"
+  # 先验证整份快照，再替换任何文件。恢复过程中断时保留快照，下一次可重新执行。
+  for _db_name in $UPGRADE_DB_FILES; do
+    _db_dst="$INSTALL_ROOT/data/$_db_name"
+    [ ! -L "$_db_dst" ] && { [ ! -e "$_db_dst" ] || [ -f "$_db_dst" ]; } || return 1
+    _db_hash=$(awk -v name="$_db_name" '$1 == name { print $2 }' "$UPGRADE_TX/sqlite-snapshot") || return 1
+    _db_src="$_db_backup/$_db_name"
+    [ ! -L "$_db_src" ] || return 1
+    if [ "$_db_hash" = absent ]; then
+      [ ! -e "$_db_src" ] || return 1
+    else
+      [ "${#_db_hash}" = 64 ] && [ -f "$_db_src" ] && [ "$(openbox_sha256 "$_db_src")" = "$_db_hash" ] || return 1
+    fi
+  done
+  (umask 077; mkdir -p "$INSTALL_ROOT/data") || return 1
+  for _db_name in $UPGRADE_DB_FILES; do
+    _db_dst="$INSTALL_ROOT/data/$_db_name"
+    if [ -f "$_db_backup/$_db_name" ]; then
+      # 组件交换失败时原数据库通常未变，省掉再次占用一整份数据库空间。
+      cmp -s "$_db_backup/$_db_name" "$_db_dst" 2>/dev/null || copy_upgrade_file "$_db_backup/$_db_name" "$_db_dst" || return 1
+    else
+      rm -f "$_db_dst" || return 1
+    fi
+  done
+}
+
 write_upgrade_tx_state() {
   mkdir -p "$UPGRADE_TX" || return 1
   printf '%s\n' "$1" > "$UPGRADE_TX/state.tmp" && mv "$UPGRADE_TX/state.tmp" "$UPGRADE_TX/state"
 }
 recover_interrupted_upgrade() {
+  # 快照与待重启标记分开存放。服务可能已接受新写入后才报告启动失败，
+  # 下一次只能补启动服务，不能再用旧快照覆盖用户数据。
+  _rec_restart="$INSTALL_ROOT/.update-restart-panel"
+  start_recovered_panel() {
+    [ -f "$_rec_restart" ] || return 0
+    if [ "${PLATFORM:-}" = systemd ]; then
+      systemctl is-active --quiet openbox-panel >/dev/null 2>&1 ||
+        systemctl start openbox-panel >/dev/null 2>&1 || die "已恢复旧文件，但原面板启动失败，请检查服务后重试。"
+    else
+      [ -x "${PANEL_SVC:-}" ] || die "已恢复旧文件，但原面板启动脚本不存在。"
+      "$PANEL_SVC" status 2>/dev/null | grep -qx running ||
+        "$PANEL_SVC" start >/dev/null 2>&1 || die "已恢复旧文件，但原面板启动失败，请检查服务后重试。"
+    fi
+    rm -f "$_rec_restart" || die "无法清除恢复后的面板启动标记。"
+  }
   _tx_comps="${UPDATE_COMPONENTS:-node panel bin openwrt debian}"
   _need_recover=0
   if [ -f "$UPGRADE_TX/state" ]; then
@@ -2063,7 +2428,15 @@ recover_interrupted_upgrade() {
       safe_rm_rf "$INSTALL_ROOT/node.old" || true
     fi
   fi
-  [ "$_need_recover" = "1" ] || return 0
+  if [ "$_need_recover" != "1" ]; then
+    # 备份尚未发布 state 或提交后清理被打断，不能留存已不再需要的密码与会话快照。
+    if [ -d "$UPGRADE_TX/data-backup" ] || [ -f "$UPGRADE_TX/sqlite-snapshot" ] ||
+       { [ -f "$_rec_restart" ] && [ -d "$UPGRADE_TX" ]; }; then
+      safe_rm_rf "$UPGRADE_TX" || die "无法清理未使用的升级快照。"
+    fi
+    start_recovered_panel
+    return 0
+  fi
 
   _tx_state=$(cat "$UPGRADE_TX/state" 2>/dev/null || echo "orphan-old")
   warn "检测到上次升级在阶段 ${_tx_state} 意外中断，先恢复旧版本组件再继续..."
@@ -2071,22 +2444,28 @@ recover_interrupted_upgrade() {
   # 恢复组件前先停掉可能仍在运行的面板进程(如 verifying 阶段新面板已启动但未通过健康检查就被强杀)，
   # 避免替换正在运行的二进制或端口冲突；恢复完成后若原本在跑再拉起。
   _rec_panel_was_up=0
+  # 恢复本身也可能中断（包括启动旧面板失败），保留原来需要拉起面板的记录。
+  [ ! -f "$UPGRADE_TX/restart-panel" ] && [ ! -f "$_rec_restart" ] || _rec_panel_was_up=1
   if [ "${PLATFORM:-}" = "systemd" ]; then
     if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet openbox-panel 2>/dev/null; then
       _rec_panel_was_up=1
-      systemctl stop openbox-panel >/dev/null 2>&1 || true
+      [ ! -f "$UPGRADE_TX/state" ] || printf '1\n' > "$UPGRADE_TX/restart-panel" || die "无法记录恢复后的面板启动状态，未替换文件。"
+      systemctl stop openbox-panel >/dev/null 2>&1 || die "恢复中断升级时面板停止失败，已保留现场与 .old 备份。"
       _rec_w=0
-      while [ "$_rec_w" -lt 10 ] && systemctl is-active --quiet openbox-panel 2>/dev/null; do
+      while systemctl is-active --quiet openbox-panel 2>/dev/null; do
+        [ "$_rec_w" -lt 10 ] || die "恢复中断升级时面板未停止，已保留现场与 .old 备份。"
         sleep 1
         _rec_w=$((_rec_w + 1))
       done
     fi
   elif [ -n "${PANEL_SVC:-}" ] && [ -x "${PANEL_SVC:-}" ]; then
-    if "$PANEL_SVC" status 2>/dev/null | grep -q running; then
+    if "$PANEL_SVC" status 2>/dev/null | grep -qx running; then
       _rec_panel_was_up=1
-      "$PANEL_SVC" stop >/dev/null 2>&1 || true
+      [ ! -f "$UPGRADE_TX/state" ] || printf '1\n' > "$UPGRADE_TX/restart-panel" || die "无法记录恢复后的面板启动状态，未替换文件。"
+      "$PANEL_SVC" stop >/dev/null 2>&1 || die "恢复中断升级时面板停止失败，已保留现场与 .old 备份。"
       _rec_w=0
-      while [ "$_rec_w" -lt 10 ] && "$PANEL_SVC" status 2>/dev/null | grep -q running; do
+      while "$PANEL_SVC" status 2>/dev/null | grep -qx running; do
+        [ "$_rec_w" -lt 10 ] || die "恢复中断升级时面板未停止，已保留现场与 .old 备份。"
         sleep 1
         _rec_w=$((_rec_w + 1))
       done
@@ -2113,34 +2492,39 @@ recover_interrupted_upgrade() {
     fi
   done
 
-  if [ -d "$UPGRADE_TX/initd-backup" ]; then
+  if [ -f "$UPGRADE_TX/state" ] && [ -d "$UPGRADE_TX/initd-backup" ]; then
     for _rb in openbox openbox-panel; do
       if [ -e "$UPGRADE_TX/initd-backup/$_rb" ]; then
-        cp "$UPGRADE_TX/initd-backup/$_rb" "$INITD_DIR/$_rb$INITD_SUFFIX" || _rec_failed="$_rec_failed initd:$_rb"
+        copy_upgrade_file "$UPGRADE_TX/initd-backup/$_rb" "$INITD_DIR/$_rb$INITD_SUFFIX" || _rec_failed="$_rec_failed initd:$_rb"
       fi
     done
-    [ -n "$INITD_SUFFIX" ] && systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ -n "$INITD_SUFFIX" ]; then
+      systemctl daemon-reload >/dev/null 2>&1 || _rec_failed="$_rec_failed systemd"
+    fi
     if [ -e "$UPGRADE_TX/initd-backup/meta.json" ]; then
-      cp "$UPGRADE_TX/initd-backup/meta.json" "$INSTALL_ROOT/meta.json" || _rec_failed="$_rec_failed meta.json"
+      copy_upgrade_file "$UPGRADE_TX/initd-backup/meta.json" "$INSTALL_ROOT/meta.json" || _rec_failed="$_rec_failed meta.json"
     fi
     for _rb in update.sh uninstall.sh; do
       if [ -e "$UPGRADE_TX/initd-backup/$_rb" ]; then
-        cp -p "$UPGRADE_TX/initd-backup/$_rb" "$INSTALL_ROOT/$_rb" || _rec_failed="$_rec_failed $_rb"
+        copy_upgrade_file "$UPGRADE_TX/initd-backup/$_rb" "$INSTALL_ROOT/$_rb" || _rec_failed="$_rec_failed $_rb"
       fi
     done
   fi
 
+  if [ -f "$UPGRADE_TX/state" ] && { [ -d "$UPGRADE_TX/data-backup" ] || [ -f "$UPGRADE_TX/sqlite-snapshot" ]; }; then
+    restore_upgrade_database || _rec_failed="$_rec_failed SQLite"
+  fi
   if [ -n "$_rec_failed" ]; then
     die "恢复上次中断的升级失败(未恢复:$_rec_failed)，已保留现场与 .old 备份，未继续替换。请手工检查 $INSTALL_ROOT 后重试。"
   fi
-  [ -d "$UPGRADE_TX" ] && safe_rm_rf "$UPGRADE_TX"
   if [ "$_rec_panel_was_up" = "1" ]; then
-    if [ "${PLATFORM:-}" = "systemd" ]; then
-      systemctl start openbox-panel >/dev/null 2>&1 || true
-    elif [ -n "${PANEL_SVC:-}" ] && [ -x "${PANEL_SVC:-}" ]; then
-      "$PANEL_SVC" start >/dev/null 2>&1 || true
-    fi
+    touch "$_rec_restart" || die "无法记录待启动的旧面板，已保留恢复事务。"
   fi
+  rm -f "$UPGRADE_TX/state" || die "无法结束已恢复的升级事务。"
+  if [ -d "$UPGRADE_TX" ]; then
+    safe_rm_rf "$UPGRADE_TX" || die "无法清理已恢复的升级快照，尚未启动面板。"
+  fi
+  start_recovered_panel
   info "已将上次中断的升级完整恢复到升级前状态，继续检查升级..."
 }
 
@@ -2149,8 +2533,8 @@ check_installed() {
     # 同上:给能直接照抄的命令,别只说"请使用 install.sh"
     die "未检测到现有 Open-Box 安装($INSTALL_ROOT)。首次安装请复制下面这条命令运行:
   curl -fsSL https://raw.githubusercontent.com/liandu2024/Open-Box/main/scripts/install.sh | sh
-如 GitHub 无法直连,可走镜像:
-  curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/liandu2024/Open-Box/main/scripts/install.sh | sh
+无法直连时，请从可信设备取得并核实 install.sh，复制到当前目录后运行:
+  sh install.sh --mirror
 "
   fi
 }
@@ -2208,8 +2592,18 @@ check_storage() {
   case "$kb" in
     ''|*[!0-9]*) die "无法检测可用存储空间(df 命令输出异常)。" ;;
   esac
-  if [ "$kb" -lt "$MIN_FREE_KB" ]; then
-    die "可用存储不足:检测到约 $((kb / 1024))MB,升级至少需要 180MB 可用空间。"
+  # 提前检查快照与回退时最大单文件的临时空间，避免换完程序才发现数据库无法还原。
+  _db_kb=0
+  _largest_kb=0
+  for _db_name in $UPGRADE_DB_FILES; do
+    _db_size=$(openbox_file_size "$INSTALL_ROOT/data/$_db_name")
+    _file_kb=$(( (_db_size + 1023) / 1024 ))
+    _db_kb=$((_db_kb + _file_kb))
+    [ "$_file_kb" -le "$_largest_kb" ] || _largest_kb=$_file_kb
+  done
+  _needed_kb=$((MIN_FREE_KB + _db_kb + _largest_kb))
+  if [ "$kb" -lt "$_needed_kb" ]; then
+    die "可用存储不足:检测到约 $((kb / 1024))MB,升级和数据库回退至少需要 $(((_needed_kb + 1023) / 1024))MB 可用空间。"
   fi
 }
 
@@ -2255,18 +2649,31 @@ resolve_channel() {
   esac
 }
 
+# 自刷新比升级主流程更早，必须先用本机面板校验脚本，不能执行尚未验签的下载内容。
+openbox_verify_update_script() (
+  [ "$RELEASE_VERIFIER" = panel ] || return 1
+  _ovu_current=$(sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p' "$INSTALL_ROOT/meta.json" 2>/dev/null | head -n 1)
+  [ -n "$_ovu_current" ] && _rr_ver_lt "$_ovu_current" "$2" || return 1
+  TMP_DL=$(make_tmp_dir "$TMP_PARENT/.open-box-script") || return 1
+  trap 'safe_rm_rf "$TMP_DL"' EXIT
+  RELEASE_MANIFEST="$TMP_DL/$RELEASE_MANIFEST_NAME"
+  RELEASE_TAG="$2"
+  fetch_to_file_probe "$1/$RELEASE_MANIFEST_NAME" "$RELEASE_MANIFEST" &&
+    fetch_to_file_probe "$1/$RELEASE_MANIFEST_NAME.sig" "$RELEASE_MANIFEST.sig" &&
+    openbox_release_asset update.sh "$3"
+)
+
 # 装好的旧脚本只负责派发:先取最新 Release 的升级脚本,再由它执行这次升级。放在后台派发之后、
-# 获取升级锁之前,LuCI / 面板不会为下载脚本等待,重新执行也不会撞上自己持有的锁。
+# 真正的 worker 持锁取脚本，exec 后沿用同一 PID。
 # --probe / --cancel 已在上面返回;手动下载到安装目录外的脚本也直接执行(发布验收用)。
 refresh_update_script() {
   detect_downloader
   ensure_tmp_parent
   resolve_channel
   _fresh="$TMP_PARENT/.openbox-update-fresh.$$.sh"
-  trap 'restore_core_if_suspended || true; rm -f -- "$_fresh"; if [ "${OPENBOX_UPDATE_RELOCATED:-0}" = "1" ]; then rm -f -- "$0"; fi' EXIT
+  trap 'restore_core_if_suspended || true; if [ -n "${UPDATE_LOCK:-}" ]; then release_update_lock; fi; rm -f -- "$_fresh"; if [ "${OPENBOX_UPDATE_RELOCATED:-0}" = "1" ]; then rm -f -- "$0"; fi' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  STATUS_PID=$$
   STATUS_ITEM="script"
   STATUS_ATTEMPTS=""
   write_status starting "" "" "正在获取最新升级脚本"
@@ -2310,6 +2717,7 @@ refresh_update_script() {
     if [ "$_rus_dl_rc" = "0" ] \
       && [ "$(head -n 1 "$_fresh" 2>/dev/null)" = '#!/bin/sh' ] \
       && grep -q '^# Open-Box 升级脚本' "$_fresh" 2>/dev/null \
+      && openbox_verify_update_script "${_url%/*}" "$_refresh_tag" "$_fresh" \
       && sh -n "$_fresh" 2>/dev/null; then
       _ready=1
       [ -n "$EXPECT_VERSION" ] || [ "$ROLLBACK_MODE" = "1" ] || EXPECT_VERSION="$_refresh_tag"
@@ -2348,42 +2756,43 @@ refresh_update_script() {
       ;;
   esac
   [ -z "$EXPECT_VERSION" ] || set -- "$@" --expect "$EXPECT_VERSION"
+  [ -z "${EXPECTED_SHA256:-}" ] || set -- "$@" --expected-sha256 "$EXPECTED_SHA256"
   rm -f -- "$0"
+  # 旧版脚本不会识别同 PID 的接力，交给它自行取锁。
+  if [ -n "${UPDATE_LOCK:-}" ] && ! grep -q '^claim_update_lock() {' "$_fresh"; then release_update_lock; fi
   # argv 已完整接力，清掉旧 worker 环境记录；镜像暂存着旧脚本时也不会重复解析渠道。
-  OPENBOX_UPDATE_CHANNEL_OVERRIDE= OPENBOX_UPDATE_MIRROR_PREFIX= OPENBOX_UPDATE_EXPECT= \
+  OPENBOX_UPDATE_CHANNEL_OVERRIDE= OPENBOX_UPDATE_MIRROR_PREFIX= OPENBOX_UPDATE_EXPECT= OPENBOX_UPDATE_EXPECTED_SHA256= \
     OPENBOX_UPDATE_REFRESHED=1 OPENBOX_UPDATE_RELOCATED=1 OPENBOX_UPDATE_DISPATCHED=1 \
     OPENBOX_UPDATE_CORE_WAS_UP="${OPENBOX_UPDATE_CORE_WAS_UP:-0}" \
     OPENBOX_CORE_SUSPENDED="${OPENBOX_CORE_SUSPENDED:-0}" \
     exec sh "$_fresh" "$@"
 }
 
-if [ "${OPENBOX_UPDATE_RELOCATED:-0}" = "1" ] && [ "${OPENBOX_UPDATE_REFRESHED:-0}" != "1" ]; then
-  refresh_update_script
-fi
-
 # 接力脚本可能继承“内核已暂停”。在预检及临时目录创建之前就接管恢复责任，
 # 避免 set -e / 信号退出时留下已暂停的内核。--probe / --cancel / --detach 派发已返回。
-trap 'restore_core_if_suspended || true; if [ "${OPENBOX_UPDATE_RELOCATED:-0}" = "1" ]; then rm -f -- "$0"; fi' EXIT
+trap 'cleanup_active_copy_tmp_dir || true; restore_core_if_suspended || true; release_update_lock; if [ "${OPENBOX_UPDATE_RELOCATED:-0}" = "1" ]; then rm -f -- "$0"; fi' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# 走到这里,说明既不是 --probe 也不是 --cancel:这是真正要执行升级逻辑的进程
-# (前台同步调用,或 --detach 派生出的后台子进程)。从这里开始,STATUS_PID 才被
-# 赋值为非空——write_status() 从此真正写文件(见该函数定义处的说明)。清掉可能
-# 残留的取消标志:防止上一次更新遗留、没能及时清理的标志,把这一次刚启动的全新
-# 更新立刻取消掉。
+claim_update_lock
 STATUS_PID=$$
-# 单实例锁:mkdir 是原子的;锁里记 pid,持锁进程已死(OOM、断电后重启)就接管
-UPDATE_LOCK="$STATUS_PATH.lock"
-if ! mkdir "$UPDATE_LOCK" 2>/dev/null; then
-  _lock_pid=$(cat "$UPDATE_LOCK/pid" 2>/dev/null)
-  if [ -n "$_lock_pid" ] && kill -0 "$_lock_pid" 2>/dev/null; then
-    die "已有一次更新在进行中(pid $_lock_pid),请等它结束或先取消。"
-  fi
-  rm -rf "$UPDATE_LOCK" 2>/dev/null
-  mkdir "$UPDATE_LOCK" 2>/dev/null || die "无法创建更新锁 ${UPDATE_LOCK}。"
+# 中断时 bin/ 可能缺失，或与 meta.json 不属于同一版本。先恢复已安装的可信版本，
+# 不执行半升级状态下的验签程序，也不在恢复前刷新脚本。
+_defer_verifier=0
+if [ -f "$INSTALL_ROOT/.update-tx/state" ] || { [ -d "$INSTALL_ROOT/bin.old" ] && [ ! -d "$INSTALL_ROOT/bin" ]; }; then
+  _defer_verifier=1
+else
+  openbox_select_verifier "$INSTALL_ROOT/bin/openbox-panel"
 fi
-echo "$$" > "$UPDATE_LOCK/pid" 2>/dev/null || true
+if [ "$_defer_verifier" = 0 ] && [ "$RELEASE_VERIFIER" = panel ] && [ "${OPENBOX_UPDATE_RELOCATED:-0}" = "1" ] && [ "${OPENBOX_UPDATE_REFRESHED:-0}" != "1" ]; then
+  refresh_update_script
+fi
+
+# refresh_update_script 会替换退出钩子，走随包脚本时重新接管。
+trap 'cleanup_active_copy_tmp_dir || true; restore_core_if_suspended || true; release_update_lock; if [ "${OPENBOX_UPDATE_RELOCATED:-0}" = "1" ]; then rm -f -- "$0"; fi' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # 派发进程在 fork 之前已经清过一次取消标志;这里再清会把"派发到 worker 启动之间"到达的
 # 取消请求抹掉。只有前台直接执行(没有派发进程)才需要在这里清残留。
 [ "${OPENBOX_UPDATE_DISPATCHED:-0}" = "1" ] || rm -f "$CANCEL_FLAG" 2>/dev/null || true
@@ -2424,6 +2833,9 @@ info "预检..."
 check_root
 detect_platform
 recover_interrupted_upgrade
+if [ "$_defer_verifier" = 1 ]; then
+  openbox_select_verifier "$INSTALL_ROOT/bin/openbox-panel"
+fi
 check_installed
 map_arch
 cleanup_stale_stage_dirs
@@ -2495,6 +2907,18 @@ dep_feeds() {
     *) echo "软件源配置" ;;
   esac
 }
+# 面板的后台升级进程继承 ProtectSystem=full。仅把补齐依赖的 apt 操作交给
+# 系统管理器，保持原有超时和同步等待，失败后仍走下方的逐项诊断。
+dep_run_manager() {
+  if [ "${PLATFORM:-}" = systemd ] && [ "${OPENBOX_PANEL_SANDBOXED:-}" = 1 ]; then
+    [ "$1" = apt-get ] || return 1
+    shift
+    systemd-run --quiet --wait --pipe --collect --property=RuntimeMaxSec=180s \
+      --setenv=DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get "$@"
+  else
+    $_dep_to "$@"
+  fi
+}
 ensure_dependencies() {
   if [ "${OPENBOX_SKIP_DEPS:-}" = "1" ]; then
     info "按 OPENBOX_SKIP_DEPS=1 跳过系统依赖检查。"
@@ -2536,13 +2960,13 @@ ensure_dependencies() {
     _dep_to=""
     command -v timeout >/dev/null 2>&1 && _dep_to="timeout 180"
     _dep_updated=1
-    $_dep_to $_dep_pm update >/dev/null 2>&1 || { _dep_updated=0; warn "$_dep_pm update 失败(软件源不通?),仍尝试安装。"; }
+    dep_run_manager "$_dep_pm" update >/dev/null 2>&1 || { _dep_updated=0; warn "$_dep_pm update 失败(软件源不通?),仍尝试安装。"; }
     # 逐个装:一个装不上不连累其它(内核模块包要和当前内核版本一致,厂商固件常对不上)。记下装不上的原因,
     # 最后按原因提示——以前一律提示「opkg install 包名」,软件源不通 / 源里没有这个包时照着敲也只会得到 Unknown package
     for _d in $_dep_missing; do
       _dep_pkg=$(dep_pkg "$_d")
       [ -n "$_dep_pkg" ] || continue
-      _dep_out=$($_dep_to $_dep_verb "$_dep_pkg" 2>&1) || true
+      _dep_out=$(dep_run_manager $_dep_verb "$_dep_pkg" 2>&1) || true
       # 内核对不上时 opkg 也先打一行 Unknown package(真机输出),所以先认内核
       case "$_dep_out" in
         *"kernel (="*|*"kernel="*) _dep_kernel="$_dep_kernel $_d" ;;
@@ -2607,6 +3031,19 @@ version_less_than() {
     }'
 }
 
+# curl -f 的 22 和 wget 的下载失败无法区分 404、限流和服务器错误。
+# 只在这类失败时复核最终 HTTP 状态，只有明确的 404/410 才允许跳过版本。
+rollback_asset_missing() {
+  case "$DOWNLOADER:$2" in
+    curl:22)
+      _ram_status=$(curl -sSL -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 "$1" 2>/dev/null) || return 1 ;;
+    wget:1|wget:8)
+      _ram_status=$(wget -S -O /dev/null -T 10 "$1" 2>&1 | awk '$1 ~ /^HTTP\// { status = $2 } END { print status }') ;;
+    *) return 1 ;;
+  esac
+  [ "$_ram_status" = 404 ] || [ "$_ram_status" = 410 ]
+}
+
 # 从 GitHub 已发布的 Release 中找出当前版本的直接上一个版本。只接受
 # vMAJOR.MINOR.PATCH 形式的正式版本，自动跳过非版本标签。
 resolve_previous_tag() {
@@ -2657,16 +3094,32 @@ resolve_previous_tag() {
     done
     IFS=$_rpt_ifs
   fi
-  _rpt_best=""
-  for _rpt_tag in $_rpt_tags; do
-    if version_less_than "$_rpt_tag" "$_rpt_current"; then
-      if [ -z "$_rpt_best" ] || version_less_than "$_rpt_best" "$_rpt_tag"; then
-        _rpt_best="$_rpt_tag"
+  # 客户端也会用三段版本号。与升级探测一致，按版本倒序确认路由器资产，
+  # 同一候选先试完用户允许的来源，再考虑更早版本。
+  _rpt_ordered=$(printf '%s\n' "$_rpt_tags" | awk -F. 'NF == 3 && !seen[$0]++ {
+    printf "%010d.%010d.%010d %s\n", substr($1, 2), $2, $3, $0
+  }' | sort -r | awk '{ print $2 }')
+  _rpt_bases=$(openbox_download_sources "https://github.com/$REPO" | awk '{ print $2 }')
+  for _rpt_tag in $_rpt_ordered; do
+    version_less_than "$_rpt_tag" "$_rpt_current" || continue
+    _rpt_uncertain=0
+    for _rpt_base in $_rpt_bases; do
+      _rpt_url="$_rpt_base/releases/download/$_rpt_tag/update.sh.sha256"
+      # 命令替换在子 shell 里执行，必须在这里读退出码。
+      _rpt_rc=0
+      _rpt_sha=$(router_release_text "$_rpt_url" 10) || _rpt_rc=$?
+      if [ "$_rpt_rc" = 0 ] && printf '%s\n' "$_rpt_sha" | awk '
+        NR == 1 { name = $2; sub(/^\*/, "", name); ok = NF == 2 && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/ && name == "update.sh" }
+        NR > 1 && NF { ok = 0 }
+        END { exit !ok }'; then
+        printf '%s\n' "$_rpt_tag"
+        return 0
       fi
-    fi
+      rollback_asset_missing "$_rpt_url" "$_rpt_rc" || _rpt_uncertain=1
+    done
+    [ "$_rpt_uncertain" = 0 ] || return 2
   done
-  [ -n "$_rpt_best" ] || return 1
-  printf '%s\n' "$_rpt_best"
+  return 1
 }
 
 # 资产地址:有版本号就用带版本号的资产名。
@@ -2694,6 +3147,7 @@ cleanup() {
     openbox_kill_pid "$_DWP_ACTIVE_PID" 2>/dev/null || true
     _DWP_ACTIVE_PID=""
   fi
+  cleanup_active_copy_tmp_dir || true
   [ "${CORE_HELPERS_READY:-0}" != "1" ] || restore_core_if_suspended || true
   safe_rm_rf "$TMP_DL"
   [ -n "$STAGE_DIR" ] && safe_rm_rf "$STAGE_DIR"
@@ -2703,12 +3157,11 @@ cleanup() {
   if [ "${OPENBOX_UPDATE_RELOCATED:-0}" = "1" ]; then
     rm -f -- "$0"
   fi
-  # 文件已经换过、面板还没拉起来就走到这里(比如铺 LuCI 文件时 die 了):无论如何把面板
-  # 起来,用户至少还能进面板看到发生了什么;卡在"面板停着"是最糟的结局
-  if [ "${POST_SWAP:-0}" = "1" ] && [ "${PANEL_STARTED:-0}" != "1" ] && [ -x "${PANEL_SVC:-/etc/init.d/openbox-panel}" ]; then
+  # 事务未完成时，旧组件和数据库可能尚未配套恢复，不能擅自拉起面板。
+  if [ "${POST_SWAP:-0}" = "1" ] && [ "${PANEL_STARTED:-0}" != "1" ] && [ ! -f "$UPGRADE_TX/state" ] && [ -x "${PANEL_SVC:-/etc/init.d/openbox-panel}" ]; then
     "${PANEL_SVC:-/etc/init.d/openbox-panel}" start >/dev/null 2>&1 || true
   fi
-  [ -n "${UPDATE_LOCK:-}" ] && rm -rf "$UPDATE_LOCK" 2>/dev/null
+  release_update_lock
   return 0
 }
 ensure_tmp_parent
@@ -2745,7 +3198,10 @@ fi
 if [ "$ROLLBACK_MODE" = "1" ]; then
   [ -n "$OLD_VERSION" ] || die "无法读取当前安装版本,不能自动寻找上一个 Release。"
   info "正在查找 $OLD_VERSION 的上一个 GitHub Release..."
-  EXPECT_VERSION=$(resolve_previous_tag "$OLD_VERSION") || die "无法找到 $OLD_VERSION 的上一个正式 Release。"
+  _rpt_result=0
+  EXPECT_VERSION=$(resolve_previous_tag "$OLD_VERSION") || _rpt_result=$?
+  [ "$_rpt_result" != 2 ] || die "无法核实上一个版本的路由器资产，已停止回退。请检查网络或下载源后重试。"
+  [ "$_rpt_result" = 0 ] || die "无法找到 $OLD_VERSION 的上一个正式 Release。"
   ASSET="open-box-${EXPECT_VERSION}-linux-${ARCH}.tar.gz"
   ASSET_URL="https://github.com/$REPO/releases/download/${EXPECT_VERSION}/$ASSET"
   SHA_URL="$ASSET_URL.sha256"
@@ -2779,10 +3235,34 @@ if [ "$ROLLBACK_MODE" = "0" ] && [ -n "$EXPECT_VERSION" ] && [ -n "$OLD_VERSION"
   exit 0
 fi
 
+# 显式指纹只是附加约束，不替代正式发布、历史回退或用户指定完整包时的验签。
+if [ -z "$RELEASE_VERIFIER" ] &&
+   { [ -n "$RELEASE_VERIFY_PUBLIC_KEY_HEX" ] || [ -n "$EXPECTED_SHA256" ] || [ "$ROLLBACK_MODE" = 1 ]; }; then
+  die "缺少官方 Ed25519 验签公钥或工具，不能继续升级或回退。"
+fi
+if ! openbox_load_release "${ASSET_URL%/*}" "$EXPECT_VERSION"; then
+  if [ "$ROLLBACK_MODE" = 1 ]; then
+    die "无法验证目标版本的官方 Ed25519 签名清单，未签名的历史版本不支持在线回退。"
+  fi
+  die "官方 Ed25519 发布清单缺失、签名无效或版本不匹配，已放弃升级。"
+fi
+if [ -n "$RELEASE_VERIFIER" ] && [ -z "$EXPECT_VERSION" ]; then
+  if [ -n "$OLD_VERSION" ] && ! version_less_than "$OLD_VERSION" "$RELEASE_TAG"; then
+    info "签名清单版本 $RELEASE_TAG 不高于已安装版本 ${OLD_VERSION}，无需升级。"
+    write_status done "" "" "无需升级"
+    exit 0
+  fi
+  EXPECT_VERSION=$RELEASE_TAG
+  set_asset_urls
+fi
+
 # 使用本机 Go 面板内置的 component-update 执行 schema:2 按需组件升级。
 # 绝不 source 老版 Node 的 panel/server/system/update-components.sh(老版脚本会强制要求
 # runtime/node 与 schema:1,导致从 Node 旧版跨代升级到纯 Go 新版直接报错)。
 prepare_go_component_update() {
+  # 组件拼装无法证明完整归档的指纹。用户显式指定时必须下载、验证原包。
+  [ -z "$EXPECTED_SHA256" ] || return 1
+  [ -n "$RELEASE_VERIFIER" ] || return 1
   _go_panel="$INSTALL_ROOT/bin/openbox-panel"
   [ -x "$_go_panel" ] || return 1
   if [ -n "$EXPECT_VERSION" ]; then
@@ -2799,6 +3279,7 @@ prepare_go_component_update() {
     warn "未取到组件清单,改用完整安装包升级。"
     return 1
   fi
+  openbox_release_asset "$_manifest_name" "$TMP_DL/components.json" || die "组件清单与官方签名不符，已放弃升级。"
   if fetch_to_file_trusted "$_manifest_base/$_manifest_name.sha256" "$TMP_DL/components.json.sha256" sha; then
     _cm_want=$(awk 'NR==1{print $1}' "$TMP_DL/components.json.sha256" 2>/dev/null || true)
     if command -v sha256sum >/dev/null 2>&1; then
@@ -2892,7 +3373,9 @@ preserve_optional_mihomo_in_stage() {
   _pm_ver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$STAGE_DIR/meta.json" 2>/dev/null | head -n 1)
   _pm_mf="open-box-${_pm_ver}-linux-${ARCH}-components.json"
   _pm_base="https://github.com/$REPO/releases/download/$_pm_ver"
-  if [ -n "$_pm_ver" ] && fetch_to_file_trusted "$_pm_base/$_pm_mf" "$TMP_DL/mihomo-components.json" json; then
+  if [ -n "$RELEASE_VERIFIER" ] && [ -n "$_pm_ver" ] && \
+     fetch_to_file_trusted "$_pm_base/$_pm_mf" "$TMP_DL/mihomo-components.json" json; then
+    openbox_release_asset "$_pm_mf" "$TMP_DL/mihomo-components.json" || die "Mihomo 组件清单与官方签名不符，已放弃升级。"
     _pm_line=$("$STAGE_DIR/bin/openbox-panel" component-update plan "$TMP_DL/mihomo-components.json" "$INSTALL_ROOT" "$ARCH" "$_pm_ver" 2>/dev/null | awk '$1 == "kernel-mihomo" { print; exit }' || true)
     if [ -n "$_pm_line" ]; then
       set -- $_pm_line
@@ -2945,6 +3428,8 @@ while :; do
   STATUS_ITEM="package"
   fetch_to_file_trusted "$SHA_URL" "$TMP_DL/$ASSET.sha256.pre" sha || die "下载校验文件失败:${SHA_URL}。现有安装未改动。"
   _pre_sha=$(awk 'NR==1{print $1}' "$TMP_DL/$ASSET.sha256.pre" 2>/dev/null | tr 'A-F' 'a-f')
+  [ -z "$EXPECTED_SHA256" ] || [ "$_pre_sha" = "$EXPECTED_SHA256" ] || die "发布包摘要与 --expected-sha256 不一致，已放弃升级。"
+  openbox_confirm_digest "$SHA_URL" "$_pre_sha" || die "无法从两个独立镜像确认完整包摘要，请改用 --direct 或安装 OpenSSL 3。"
   check_cancel_and_abort
 
   info "下载发布包:$ASSET"
@@ -2983,6 +3468,12 @@ else
   die "系统缺少 sha256sum/shasum,无法校验升级包完整性。现有安装未改动。"
 fi
 
+if [ -n "$RELEASE_VERIFIER" ]; then
+  openbox_release_asset "$ASSET" "$TMP_DL/$ASSET" || die "升级包名称、大小或摘要与官方签名清单不符。"
+fi
+if [ -n "$EXPECTED_SHA256" ] && [ "$(openbox_sha256 "$TMP_DL/$ASSET")" != "$EXPECTED_SHA256" ]; then
+  die "实际升级包与 --expected-sha256 不一致，已放弃升级。"
+fi
 info "校验 SHA256..."
 if ! ( cd "$TMP_DL" && $SHA_TOOL $SHA_ARGS "$ASSET.sha256" >/dev/null ); then
   die "升级包校验失败(SHA256 不匹配),已放弃升级,现有安装未做任何改动。"
@@ -3074,10 +3565,23 @@ if [ "${OPENBOX_UPDATE_CORE_WAS_UP:-0}" = "1" ] || { [ -x "$CORE_SVC" ] && "$COR
   CORE_WAS_RUNNING=1
 fi
 
+stop_update_panel() {
+  [ -x "$PANEL_SVC" ] && "$PANEL_SVC" stop >/dev/null 2>&1 || return 1
+  _panel_wait=0
+  while "$PANEL_SVC" status 2>/dev/null | grep -qx running; do
+    [ "$_panel_wait" -lt 25 ] || return 1
+    sleep 1
+    _panel_wait=$((_panel_wait + 1))
+  done
+}
+_panel_was_up=0
+"$PANEL_SVC" status 2>/dev/null | grep -qx running && _panel_was_up=1
 info "停止服务..."
 stop_core_for_commit
-if [ -x "$PANEL_SVC" ]; then
-  "$PANEL_SVC" stop >/dev/null 2>&1 || true
+if ! stop_update_panel; then
+  # stop 可能已经生效但返回失败，尽量恢复旧服务。退出钩子负责恢复旧内核。
+  "$PANEL_SVC" status 2>/dev/null | grep -qx running || "$PANEL_SVC" start >/dev/null 2>&1 || true
+  die "旧面板停止失败，未替换安装文件。"
 fi
 if [ "$ROLLBACK_MODE" = "1" ]; then
   openbox_clear_wan_rules
@@ -3109,8 +3613,12 @@ fi
 SWAPPED_NEW=""
 rollback_components() {
   _rb_failed=""
-  _rb_backup_dir="$STAGE_DIR/initd-backup"
-  [ -d "$UPGRADE_TX/initd-backup" ] && _rb_backup_dir="$UPGRADE_TX/initd-backup"
+  # state 发布前未替换任何组件。此时备份可能尚未完成，禁止覆盖原件。
+  if [ ! -f "$UPGRADE_TX/state" ]; then
+    [ ! -d "$UPGRADE_TX" ] || safe_rm_rf "$UPGRADE_TX"
+    return $?
+  fi
+  _rb_backup_dir="$UPGRADE_TX/initd-backup"
   for _rb in $COMPONENTS; do
     # 新的可能已经挪进来、也可能挪到一半:只要它是这次挪进来的,先清掉
     case " $SWAPPED_NEW " in
@@ -3126,19 +3634,25 @@ rollback_components() {
   # init 脚本铺到一半失败的话,已经铺进去的也要换回旧的;meta.json 同理
   for _rb in openbox openbox-panel; do
     if [ -e "$_rb_backup_dir/$_rb" ]; then
-      cp "$_rb_backup_dir/$_rb" "$INITD_DIR/$_rb$INITD_SUFFIX" || _rb_failed="$_rb_failed initd:$_rb"
+      copy_upgrade_file "$_rb_backup_dir/$_rb" "$INITD_DIR/$_rb$INITD_SUFFIX" || _rb_failed="$_rb_failed initd:$_rb"
     fi
   done
-  [ -n "$INITD_SUFFIX" ] && systemctl daemon-reload >/dev/null 2>&1 || true
+  if [ -n "$INITD_SUFFIX" ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || _rb_failed="$_rb_failed systemd"
+  fi
   if [ -e "$_rb_backup_dir/meta.json" ]; then
-    cp "$_rb_backup_dir/meta.json" "$INSTALL_ROOT/meta.json" || _rb_failed="$_rb_failed meta.json"
+    copy_upgrade_file "$_rb_backup_dir/meta.json" "$INSTALL_ROOT/meta.json" || _rb_failed="$_rb_failed meta.json"
   fi
   for _rb in update.sh uninstall.sh; do
     if [ -e "$_rb_backup_dir/$_rb" ]; then
-      cp -p "$_rb_backup_dir/$_rb" "$INSTALL_ROOT/$_rb" || _rb_failed="$_rb_failed $_rb"
+      copy_upgrade_file "$_rb_backup_dir/$_rb" "$INSTALL_ROOT/$_rb" || _rb_failed="$_rb_failed $_rb"
     fi
   done
+  if [ -d "$UPGRADE_TX/data-backup" ] || [ -f "$UPGRADE_TX/sqlite-snapshot" ]; then
+    restore_upgrade_database || _rb_failed="$_rb_failed SQLite"
+  fi
   if [ -z "$_rb_failed" ]; then
+    rm -f "$UPGRADE_TX/state" || return 1
     [ -d "$UPGRADE_TX" ] && safe_rm_rf "$UPGRADE_TX"
     return 0
   fi
@@ -3162,19 +3676,33 @@ panel_healthy() {
       curl) _ph_body=$(curl -fsS --max-time 3 "http://127.0.0.1:$_ph_port/api/health" 2>/dev/null || true) ;;
       *) _ph_body=$(wget -q -T 3 -O - "http://127.0.0.1:$_ph_port/api/health" 2>/dev/null || true) ;;
     esac
-    case "$_ph_body" in *'"ok":true'*) return 0 ;; esac
+    case "$_ph_body" in
+      *'"ok":true'*)
+        # 启动时的版本快照与正在应答的二进制必须同时匹配，磁盘上的 meta.json
+        # 已被替换，不能单凭它或旧进程的 200 应答提交事务。
+        [ -n "${2:-}" ] || return 0
+        _ph_version=$(printf '%s' "$_ph_body" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')
+        _ph_pid=$(printf '%s' "$_ph_body" | sed -n 's/.*"pid":\([0-9][0-9]*\)[,}].*/\1/p')
+        if [ "$_ph_version" = "$2" ] && [ -n "$_ph_pid" ] && [ "${3:-/proc}/$_ph_pid/exe" -ef "$INSTALL_ROOT/bin/openbox-panel" ]; then
+          return 0
+        fi
+        # 显式降级到仅有 ok 的旧版协议时，要求面板服务确实完成停、启。
+        if [ "${ROLLBACK_MODE:-0}" = 1 ] && [ -z "$_ph_version$_ph_pid" ] && "$PANEL_SVC" status 2>/dev/null | grep -qx running; then
+          return 0
+        fi ;;
+    esac
     [ "$(date +%s)" -lt "$_ph_deadline" ] || return 1
     sleep 2
   done
 }
 
 restart_core() {
-  CORE_MSG="内核未自动重启——如之前配置并运行着代理服务,请到面板重新启动它。"
+  CORE_MSG="升级前内核未运行，保持停止。"
   [ "$CORE_WAS_RUNNING" = "1" ] || return 0
   if ! panel_healthy "${OPENBOX_UPDATE_HEALTH_WAIT:-90}"; then
     warn "面板尚未应答,没有自动部署内核,请在面板恢复后手动启动。"
     CORE_MSG="面板尚未应答,内核未自动重启;请在面板恢复后手动启动。"
-    return 0
+    return 1
   fi
   PANEL_GO_BIN="$INSTALL_ROOT/bin/openbox-panel"
   DEPLOY_CLI="$INSTALL_ROOT/panel/server/cli/deploy.mjs"
@@ -3187,13 +3715,12 @@ restart_core() {
   if [ -n "$_deploy_mode" ]; then
     write_status restarting_core "" "" "面板已重启,正在重新生成配置并启动内核"
     info "升级前内核在运行,重新生成配置并启动内核..."
-    _deploy_out="${TMPDIR:-/tmp}/openbox-update-deploy.log"
+    _deploy_out="$UPDATE_STATE_DIR/deploy.log"
     _deploy_try=1
     while :; do
       if [ "$_deploy_mode" = "go" ]; then
         if (cd / && OPENBOX_ROOT="$INSTALL_ROOT" ZASHBOARD_DB_PATH="$INSTALL_ROOT/data/openbox.sqlite" \
            "$PANEL_GO_BIN" deploy) >"$_deploy_out" 2>&1; then
-          CORE_MSG="内核已重新生成配置并启动。"
           break
         else
           _deploy_rc=$?
@@ -3202,7 +3729,6 @@ restart_core() {
         if (cd / && OPENBOX_ROOT="$INSTALL_ROOT" ZASHBOARD_DB_PATH="$INSTALL_ROOT/data/openbox.sqlite" \
            LD_PRELOAD="$(cat "$INSTALL_ROOT/data/node-preload" 2>/dev/null)" \
            OPENSSL_CONF=/dev/null LD_LIBRARY_PATH="$INSTALL_ROOT/node/lib" "$INSTALL_ROOT/node/bin/node" "$DEPLOY_CLI") >"$_deploy_out" 2>&1; then
-          CORE_MSG="内核已重新生成配置并启动。"
           break
         else
           _deploy_rc=$?
@@ -3217,20 +3743,31 @@ restart_core() {
       warn "内核启动失败(部署退出码 $_deploy_rc),部署输出的最后几行(全文在 $_deploy_out):"
       tail -n 15 "$_deploy_out" 2>/dev/null | sed 's/^/    /' >&2
       CORE_MSG="内核启动失败,请到面板查看原因后重新启动。"
-      break
+      return 1
     done
   else
     warn "这个版本没有自动启动内核的脚本,请到面板重新启动内核。"
     CORE_MSG="这个版本没有自动启动内核的脚本,请到面板重新启动内核。"
+    return 1
   fi
+  _core_wait=0
+  while ! "$CORE_SVC" status 2>/dev/null | grep -qx running; do
+    if [ "$_core_wait" -ge 25 ]; then
+      CORE_MSG="部署返回成功，但内核未进入运行状态。"
+      return 1
+    fi
+    sleep 1
+    _core_wait=$((_core_wait + 1))
+  done
+  CORE_MSG="内核已重新生成配置并启动。"
 }
 
 swap_failed() {
   if rollback_components; then
     # 旧版本的面板和内核拉回来:面板以前靠退出时的 cleanup 拉,内核没人管,升级前在跑的就一直停着
-    "$PANEL_SVC" start >/dev/null 2>&1 || true
+    "$PANEL_SVC" start >/dev/null 2>&1 || die "$1 旧文件已还原，但原面板启动失败。"
     PANEL_STARTED=1
-    restart_core
+    restart_core || die "$1 旧文件已还原，但原服务未恢复。$CORE_MSG"
     die "$1 已把 node/ panel/ bin/ openwrt/ 与 init 脚本整体回退到升级前的版本,现有安装应仍完整($INSTALL_ROOT);${CORE_MSG}请检查磁盘空间与权限后重试。"
   fi
   die "$1 回退时也失败了(没能挪回:$_rb_failed),安装现处于不一致状态:请检查 $INSTALL_ROOT 下各组件与对应的 .old 目录,必要时手工把 .old 挪回原名,或重新运行 update.sh。"
@@ -3249,20 +3786,24 @@ for comp in $COMPONENTS; do
 done
 # 持久化升级事务目录（位于 $INSTALL_ROOT/.update-tx，断电/SIGKILL 后重启由 recover_interrupted_upgrade 读回）
 safe_rm_rf "$UPGRADE_TX"
-mkdir -p "$UPGRADE_TX/initd-backup" || swap_failed "无法创建升级事务目录。"
+(umask 077; mkdir -p "$UPGRADE_TX/initd-backup") || swap_failed "无法创建升级事务目录。"
 printf '%s\n' "$COMPONENTS" > "$UPGRADE_TX/components" || swap_failed "无法记录升级组件清单。"
 printf '%s\n' "${OLD_VERSION:-}" > "$UPGRADE_TX/old_version" || swap_failed "无法记录旧版本号。"
 : > "$UPGRADE_TX/swapped" || swap_failed "无法初始化升级组件日志。"
 : > "$UPGRADE_TX/new_only" || swap_failed "无法初始化新增组件日志。"
-[ -e "$INSTALL_ROOT/meta.json" ] && { cp "$INSTALL_ROOT/meta.json" "$UPGRADE_TX/initd-backup/meta.json" || swap_failed "无法持久化备份 meta.json。"; }
+[ -e "$INSTALL_ROOT/meta.json" ] && { copy_upgrade_file "$INSTALL_ROOT/meta.json" "$UPGRADE_TX/initd-backup/meta.json" || swap_failed "无法持久化备份 meta.json。"; }
 for _script in update.sh uninstall.sh; do
-  [ -e "$INSTALL_ROOT/$_script" ] && { cp -p "$INSTALL_ROOT/$_script" "$UPGRADE_TX/initd-backup/$_script" || swap_failed "无法持久化备份 ${_script}。"; }
+  [ -e "$INSTALL_ROOT/$_script" ] && { copy_upgrade_file "$INSTALL_ROOT/$_script" "$UPGRADE_TX/initd-backup/$_script" || swap_failed "无法持久化备份 ${_script}。"; }
 done
 for _initd in openbox openbox-panel; do
   if [ -e "$INITD_DIR/$_initd$INITD_SUFFIX" ]; then
-    cp "$INITD_DIR/$_initd$INITD_SUFFIX" "$UPGRADE_TX/initd-backup/$_initd" || swap_failed "无法持久化备份 $INITD_DIR/$_initd${INITD_SUFFIX}。"
+    copy_upgrade_file "$INITD_DIR/$_initd$INITD_SUFFIX" "$UPGRADE_TX/initd-backup/$_initd" || swap_failed "无法持久化备份 $INITD_DIR/$_initd${INITD_SUFFIX}。"
   fi
 done
+if [ "$_panel_was_up" = 1 ]; then
+  printf '1\n' > "$UPGRADE_TX/restart-panel" || swap_failed "无法记录升级前的面板状态。"
+fi
+snapshot_upgrade_database || swap_failed "无法备份 SQLite 数据库，未替换任何组件。"
 write_upgrade_tx_state "backing_up" || swap_failed "无法写入升级事务阶段。"
 
 for comp in $COMPONENTS; do
@@ -3281,15 +3822,8 @@ for comp in $COMPONENTS; do
     mv "$STAGE_DIR/$comp" "$INSTALL_ROOT/$comp" || swap_failed "替换 $comp 失败(可能是磁盘空间不足)。"
   fi
 done
-# meta.json 也留一份:回退后版本号要跟组件一致,不能旧组件挂着新版本号
-mkdir -p "$STAGE_DIR/initd-backup" || swap_failed "无法创建备份目录。"
-[ -e "$INSTALL_ROOT/meta.json" ] && { cp "$INSTALL_ROOT/meta.json" "$STAGE_DIR/initd-backup/meta.json" || swap_failed "无法备份 meta.json。"; }
 # 换不上就整体回退:组件已经是新的,meta 还是旧的的话版本号、组件核对(下次升级按它算复用)都会错(GPT 复核第四项)
 mv "$STAGE_DIR/meta.json" "$INSTALL_ROOT/meta.json" || swap_failed "替换 meta.json 失败。"
-# 升级 / 卸载脚本也备一份:新版本面板起不来要整体回退时一起换回去(rollback_components)
-for _script in update.sh uninstall.sh; do
-  [ -e "$INSTALL_ROOT/$_script" ] && { cp -p "$INSTALL_ROOT/$_script" "$STAGE_DIR/initd-backup/$_script" || swap_failed "无法备份 ${_script}。"; }
-done
 # uninstall.sh 随产物分发(LuCI 兜底页要调它),升级时一并刷新,免得留着旧版本的
 # 卸载逻辑去清理新版本铺下的东西。
 if [ -e "$STAGE_DIR/uninstall.sh" ]; then
@@ -3310,26 +3844,19 @@ chown -R 0:0 "$INSTALL_ROOT" || warn "重置 $INSTALL_ROOT 属主为 root 失败
 
 
 info "重新铺装 init 脚本与 LuCI 文件..."
-# 先把现有 init 脚本 / systemd 单元存一份到暂存目录:铺到一半失败要连组件一起整体回退
-mkdir -p "$STAGE_DIR/initd-backup" || swap_failed "无法创建 init 脚本备份目录。"
-for _initd in openbox openbox-panel; do
-  if [ -e "$INITD_DIR/$_initd$INITD_SUFFIX" ]; then
-    cp "$INITD_DIR/$_initd$INITD_SUFFIX" "$STAGE_DIR/initd-backup/$_initd" || swap_failed "无法备份现有的 $INITD_DIR/$_initd${INITD_SUFFIX}。"
-  fi
-done
 if [ "$PLATFORM" = "systemd" ]; then
   chmod +x "$INSTALL_ROOT/debian/bin/"* "$INSTALL_ROOT/debian/shim/"* 2>/dev/null || true
   cp "$INSTALL_ROOT/debian/systemd/openbox.service" "$INITD_DIR/openbox.service" || swap_failed "无法安装 $INITD_DIR/openbox.service。"
   cp "$INSTALL_ROOT/debian/systemd/openbox-panel.service" "$INITD_DIR/openbox-panel.service" || swap_failed "无法安装 $INITD_DIR/openbox-panel.service。"
   chmod 644 "$INITD_DIR/openbox.service" "$INITD_DIR/openbox-panel.service" 2>/dev/null || true
-  systemctl daemon-reload >/dev/null 2>&1 || warn "systemctl daemon-reload 失败,单元文件可能要等重启后才生效。"
+  systemctl daemon-reload >/dev/null 2>&1 || swap_failed "systemd 无法加载新单元，不能确认面板与升级脚本使用同一状态目录。"
 else
   cp "$INSTALL_ROOT/openwrt/initd/openbox" "$INITD_DIR/openbox" || swap_failed "无法安装 $INITD_DIR/openbox。"
   cp "$INSTALL_ROOT/openwrt/initd/openbox-panel" "$INITD_DIR/openbox-panel" || swap_failed "无法安装 $INITD_DIR/openbox-panel。"
   chmod +x "$INITD_DIR/openbox" "$INITD_DIR/openbox-panel"
 fi
 # 旧版本(.old)先留着:新版本的面板真的起来了才删(见下方),起不来还能整体回退
-write_upgrade_tx_state "verifying" || true
+write_upgrade_tx_state "verifying" || swap_failed "无法记录升级健康检查阶段。"
 # ---- swap:end ----
 
 if [ "$PLATFORM" = "openwrt" ]; then
@@ -3394,33 +3921,43 @@ else
   PANEL_LOG_HINT="journalctl -u openbox-panel -n 50"
 fi
 "$PANEL_SVC" enable || warn "设置面板开机自启失败,${RETRY_HINT}。"
-"$PANEL_SVC" start || warn "面板启动命令返回了非零状态,请稍后访问面板地址确认;如不可用${RETRY_HINT}。"
-PANEL_STARTED=1
-
-# ---------- 面板起来且配置可读后才删旧版本;起不来就整体回退 ----------
-# 慢的路由器上 Node 起来要十几二十秒,第一次启动还要迁移数据:给足 90 秒
-info "等待新版本的面板应答..."
-if ! panel_healthy "${OPENBOX_UPDATE_HEALTH_WAIT:-90}" || [ ! -s "$INSTALL_ROOT/meta.json" ] || ! grep -q '"version"' "$INSTALL_ROOT/meta.json" 2>/dev/null || { [ -e "$INSTALL_ROOT/data/openbox.sqlite" ] && [ ! -s "$INSTALL_ROOT/data/openbox.sqlite" ]; }; then
-  warn "新版本 $NEW_VERSION 的面板启动后一直没有应答或配置不可读,整体回退到 ${OLD_VERSION:-升级前的版本}..."
-  write_status committing "" "" "新版本的面板没有起来,正在回退到 ${OLD_VERSION:-升级前的版本}"
-  "$PANEL_SVC" stop >/dev/null 2>&1 || true
+_upgrade_failure=""
+if ! "$PANEL_SVC" start; then
+  _upgrade_failure="新面板启动命令失败"
+else
+  PANEL_STARTED=1
+  info "等待新版本的面板应答..."
+  if ! panel_healthy "${OPENBOX_UPDATE_HEALTH_WAIT:-90}" "$NEW_VERSION"; then
+    _upgrade_failure="新面板进程或版本校验失败"
+  elif [ ! -s "$INSTALL_ROOT/meta.json" ] || ! grep -q '"version"' "$INSTALL_ROOT/meta.json" 2>/dev/null || { [ -e "$INSTALL_ROOT/data/openbox.sqlite" ] && [ ! -s "$INSTALL_ROOT/data/openbox.sqlite" ]; }; then
+    _upgrade_failure="新面板配置不可读"
+  elif ! restart_core; then
+    _upgrade_failure="$CORE_MSG"
+  fi
+fi
+if [ -n "$_upgrade_failure" ]; then
+  warn "${_upgrade_failure}，整体回退到 ${OLD_VERSION:-升级前的版本}..."
+  write_status committing "" "" "${_upgrade_failure}，正在回退到 ${OLD_VERSION:-升级前的版本}"
+  # 部署可能启动了一半，不能在新服务仍运行时换回旧文件。
+  stop_core_for_commit
+  stop_update_panel || die "${_upgrade_failure}，无法停止新面板，已保留 .old 和升级事务。"
+  PANEL_STARTED=0
   openbox_clear_wan_rules
   if rollback_components; then
-    "$PANEL_SVC" start >/dev/null 2>&1 || true
-    restart_core
-    die "新版本 $NEW_VERSION 的面板启动后没有应答,已整体回退到 ${OLD_VERSION:-升级前的版本}。${CORE_MSG}请把 $PANEL_LOG_HINT 的输出发到 GitHub issue。"
+    "$PANEL_SVC" start >/dev/null 2>&1 || die "${_upgrade_failure}，旧文件已还原，但原面板启动失败。"
+    PANEL_STARTED=1
+    restart_core || die "${_upgrade_failure}，旧文件已还原，但原服务未恢复。$CORE_MSG"
+    die "${_upgrade_failure}，已整体回退到 ${OLD_VERSION:-升级前的版本}。$CORE_MSG 请检查 ${PANEL_LOG_HINT}。"
   fi
-  "$PANEL_SVC" start >/dev/null 2>&1 || true
-  die "新版本 $NEW_VERSION 的面板起不来,回退时也失败了(没能挪回:$_rb_failed),安装现处于不一致状态:请检查 $INSTALL_ROOT 下各组件与对应的 .old 目录,必要时手工把 .old 挪回原名,或重新运行安装脚本。"
+  die "${_upgrade_failure}，回退也失败了(没能挪回:$_rb_failed)，请检查 $INSTALL_ROOT 下对应的 .old 目录。"
 fi
-# 先删事务目录作为提交点，再删 .old：即使此时断电也不会触发 recover_interrupted_upgrade 误删新版本
+# 先原子删除事务标记，再清理快照和 .old。清理中断也不会用残缺快照回退新版本。
+rm -f "$UPGRADE_TX/state" || die "无法提交升级事务，请检查安装目录权限。"
 [ -d "$UPGRADE_TX" ] && safe_rm_rf "$UPGRADE_TX"
 for comp in $COMPONENTS; do
   [ -e "$INSTALL_ROOT/$comp.old" ] && safe_rm_rf "$INSTALL_ROOT/$comp.old"
 done
 [ -x "$INSTALL_ROOT/bin/openbox-panel" ] && rm -f "$INSTALL_ROOT/data/node-preload" 2>/dev/null || true
-
-restart_core
 
 write_status done "" "" "升级完成:$NEW_VERSION;$CORE_MSG"
 

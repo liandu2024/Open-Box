@@ -44,6 +44,7 @@ CHANNEL="auto"
 CHANNEL_SET=0
 MIRROR_PREFIX=""
 LOCAL_PACKAGE=""
+EXPECTED_SHA256=""
 ADOPTED_SOURCE=""
 BUILTIN_MIRRORS="
 https://ghfast.top
@@ -202,13 +203,14 @@ die() {
 
 usage() {
   cat <<'EOF'
-用法: sh install.sh [--direct | --mirror [前缀] | --file <本地包.tar.gz>] [--port 端口]
+用法: sh install.sh [--direct | --mirror [前缀] | --file <本地包.tar.gz>] [--port 端口] [--expected-sha256 <摘要>]
 
   (默认)            全自动模式:优先 GitHub 直连,不通或过慢自动轮询内置镜像
   --direct          强制仅直连 GitHub 下载,不回退镜像
   --mirror          内置镜像优先(依次尝试 ghfast.top / gh-proxy.com / gh.llkk.cc),失败回退直连
   --mirror <前缀>   严格仅使用指定镜像前缀,例如:
                      --mirror ghproxy.example.com
+  --expected-sha256 <摘要>  指定从独立可信来源取得的完整包 SHA256（64 位十六进制）
   --file <路径>     使用本地完整安装包(.tar.gz)离线安装(跳过联网下载;若存在同名 .sha256 自动校验)
   --port <端口>     指定面板端口(默认 3036)
   -h, --help        显示本帮助
@@ -263,6 +265,8 @@ openbox_port_problem() {
   _p="$1"
   case "$_p" in
     ''|*[!0-9]*) echo "端口要填 1024-65535 的数字"; return 0 ;;
+    0*) echo "端口不能以 0 开头"; return 0 ;;
+    ??????*) echo "端口要在 1024-65535 之间"; return 0 ;;
   esac
   if [ "$_p" -lt 1024 ] || [ "$_p" -gt 65535 ]; then
     echo "端口要在 1024-65535 之间(1024 以下是系统保留端口)"
@@ -329,6 +333,12 @@ while [ $# -gt 0 ]; do
             ;;
         esac
       fi
+      ;;
+    --expected-sha256)
+      [ $# -ge 2 ] && [ "${#2}" = 64 ] || die "--expected-sha256 需要 64 位十六进制摘要"
+      case "$2" in *[!0-9A-Fa-f]*) die "--expected-sha256 格式错误" ;; esac
+      EXPECTED_SHA256=$(printf '%s' "$2" | tr 'A-F' 'a-f')
+      shift 2
       ;;
     --file)
       [ "$CHANNEL_SET" = "0" ] || die "--file 不能与 --direct 或 --mirror 同时使用"
@@ -471,9 +481,9 @@ check_existing_install() {
     fi
     # 光说"请使用 update.sh"没用:用户照着敲 update.sh 只会得到 not found(真机反馈)。给完整命令。
     die "$INSTALL_ROOT 已存在且包含完整安装。如需升级,请复制下面这条命令运行:
-  curl -fsSL https://raw.githubusercontent.com/liandu2024/Open-Box/main/scripts/update.sh | sh
-如 GitHub 无法直连,可走镜像:
-  curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/liandu2024/Open-Box/main/scripts/update.sh | sh
+  sh /opt/open-box/update.sh
+使用已安装的升级脚本并优先通过内置镜像下载:
+  sh /opt/open-box/update.sh --mirror
 (也可以在面板或 LuCI → 服务 → Open-Box 页面里点升级。)"
   fi
   info "检测到保留的 $INSTALL_ROOT/data(此前卸载时选择了保留数据),安装将复用它。"
@@ -628,6 +638,18 @@ dep_feeds() {
     *) echo "软件源配置" ;;
   esac
 }
+# 面板的后台升级进程继承 ProtectSystem=full。仅把补齐依赖的 apt 操作交给
+# 系统管理器，保持原有超时和同步等待，失败后仍走下方的逐项诊断。
+dep_run_manager() {
+  if [ "${PLATFORM:-}" = systemd ] && [ "${OPENBOX_PANEL_SANDBOXED:-}" = 1 ]; then
+    [ "$1" = apt-get ] || return 1
+    shift
+    systemd-run --quiet --wait --pipe --collect --property=RuntimeMaxSec=180s \
+      --setenv=DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get "$@"
+  else
+    $_dep_to "$@"
+  fi
+}
 ensure_dependencies() {
   if [ "${OPENBOX_SKIP_DEPS:-}" = "1" ]; then
     info "按 OPENBOX_SKIP_DEPS=1 跳过系统依赖检查。"
@@ -669,13 +691,13 @@ ensure_dependencies() {
     _dep_to=""
     command -v timeout >/dev/null 2>&1 && _dep_to="timeout 180"
     _dep_updated=1
-    $_dep_to $_dep_pm update >/dev/null 2>&1 || { _dep_updated=0; warn "$_dep_pm update 失败(软件源不通?),仍尝试安装。"; }
+    dep_run_manager "$_dep_pm" update >/dev/null 2>&1 || { _dep_updated=0; warn "$_dep_pm update 失败(软件源不通?),仍尝试安装。"; }
     # 逐个装:一个装不上不连累其它(内核模块包要和当前内核版本一致,厂商固件常对不上)。记下装不上的原因,
     # 最后按原因提示——以前一律提示「opkg install 包名」,软件源不通 / 源里没有这个包时照着敲也只会得到 Unknown package
     for _d in $_dep_missing; do
       _dep_pkg=$(dep_pkg "$_d")
       [ -n "$_dep_pkg" ] || continue
-      _dep_out=$($_dep_to $_dep_verb "$_dep_pkg" 2>&1) || true
+      _dep_out=$(dep_run_manager $_dep_verb "$_dep_pkg" 2>&1) || true
       # 内核对不上时 opkg 也先打一行 Unknown package(真机输出),所以先认内核
       case "$_dep_out" in
         *"kernel (="*|*"kernel="*) _dep_kernel="$_dep_kernel $_d" ;;
@@ -996,6 +1018,124 @@ openbox_short_source_label() {
   esac
 }
 # ---- openbox-download-sources:end ----
+
+# ---- openbox-release-signature:start ----
+# 两份脚本独立运行，不从网络加载校验程序。用 sign-release-manifest.go --sync-public-key 同步。
+RELEASE_VERIFY_PUBLIC_KEY_HEX='14f575352f2799413e1ae71aa4bc349cc97ec17292342a1b6c7c0eb96d63a751'
+RELEASE_MANIFEST_NAME=open-box-release-manifest.json
+RELEASE_VERIFIER=""
+RELEASE_PANEL=""
+RELEASE_TAG=""
+
+# 首装没有可信的面板程序，只能使用宿主的 OpenSSL。升级只用已安装的面板。
+openbox_select_verifier() {
+  RELEASE_PANEL="${1:-}"
+  RELEASE_VERIFIER=""
+  if [ -z "$RELEASE_VERIFY_PUBLIC_KEY_HEX" ]; then
+    warn "开发脚本尚未配置官方发布公钥，仅可使用兼容校验。正式发布必须先配置公钥。"
+  elif [ -n "$RELEASE_PANEL" ] && [ -f "$INSTALL_ROOT/meta.json" ] &&
+       grep -Eq '"releaseVerifier"[[:space:]]*:[[:space:]]*"ed25519-v1"' "$INSTALL_ROOT/meta.json"; then
+    # 旧面板会把未知命令视为启动请求，不能用 --help 或试运行探测能力。
+    [ -x "$RELEASE_PANEL" ] || die "已安装的验签面板不可用，不能继续升级。"
+    RELEASE_VERIFIER=panel
+  elif command -v openssl >/dev/null 2>&1 && openssl pkeyutl -help 2>&1 | grep -q '[-]rawin'; then
+    RELEASE_VERIFIER=openssl
+  else
+    warn "本机没有支持 Ed25519 分离签名的面板或 OpenSSL 3，使用完整包兼容校验。"
+  fi
+}
+
+# 输入是签名工具生成的原始 JSON 和 64 字节 Ed25519 签名。验签失败不得回退到无签名安装。
+openbox_verify_manifest() {
+  _ovm_file=$1
+  _ovm_tag=$2
+  _ovm_asset=${3:-}
+  [ -s "$_ovm_file" ] && [ "$(openbox_file_size "$_ovm_file")" -le 1048576 ] || return 1
+  [ "$(openbox_file_size "$_ovm_file.sig")" = 64 ] || return 1
+  if [ "$RELEASE_VERIFIER" = panel ]; then
+    "$RELEASE_PANEL" verify-manifest --pubkey "$RELEASE_VERIFY_PUBLIC_KEY_HEX" \
+      --file "$_ovm_file" --sig "$_ovm_file.sig" --version "$_ovm_tag" --asset "$_ovm_asset"
+    return $?
+  fi
+  [ "$RELEASE_VERIFIER" = openssl ] || return 1
+  # Ed25519 SubjectPublicKeyInfo DER 前缀 + 原始公钥。BusyBox 不一定有 xxd。
+  _ovm_oct=$(LC_ALL=C awk -v key="$RELEASE_VERIFY_PUBLIC_KEY_HEX" 'BEGIN {
+    if (length(key)!=64 || key ~ /[^a-fA-F0-9]/) exit 1
+    hex="0123456789abcdef"; key="302a300506032b6570032100" tolower(key)
+    for (i=1;i<=length(key);i+=2)
+      printf "\\0%03o", (index(hex,substr(key,i,1))-1)*16+index(hex,substr(key,i+1,1))-1
+  }') || return 1
+  printf '%b' "$_ovm_oct" > "$TMP_DL/release-public.der" || return 1
+  openssl pkeyutl -verify -pubin -inkey "$TMP_DL/release-public.der" -keyform DER \
+    -rawin -in "$_ovm_file" -sigfile "$_ovm_file.sig" >/dev/null 2>&1 || return 1
+  # 只解析已验签的固定格式：一行头部，每个附件一行。拒绝缺失和重复名称。
+  LC_ALL=C awk -F '"' -v tag="$_ovm_tag" -v name="$_ovm_asset" '
+    NR==1 {
+      if ($0 !~ /^\{"schema":1,"version":"v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?","publishedAt":[1-9][0-9]*,"assets":\[$/ ||
+          (tag!="" && tag!=$6)) exit 1
+      version=$6; next
+    }
+    $0=="]}" { end=NR; next }
+    {
+      if ($0 !~ /^\{"name":"[A-Za-z0-9][A-Za-z0-9._+-]*","size":[1-9][0-9]*,"sha256":"[a-f0-9]+"\},?$/ ||
+          length($10)!=64 || seen[$4]++) exit 1
+      if (name==$4) record=$10 " " substr($7,2,length($7)-2)
+    }
+    END {
+      if (end!=NR || NR<3 || version=="" || (name!="" && record=="")) exit 1
+      print (name=="" ? version : record)
+    }' "$_ovm_file"
+}
+
+openbox_load_release() {
+  [ -n "$RELEASE_VERIFIER" ] || return 0
+  RELEASE_MANIFEST="$TMP_DL/$RELEASE_MANIFEST_NAME"
+  if [ -n "${3:-}" ]; then
+    cp "$3/$RELEASE_MANIFEST_NAME" "$RELEASE_MANIFEST" &&
+      cp "$3/$RELEASE_MANIFEST_NAME.sig" "$RELEASE_MANIFEST.sig" || return 1
+    RELEASE_TAG=$(openbox_verify_manifest "$RELEASE_MANIFEST" "$2") || return 1
+    return 0
+  fi
+  for _olr_url in $(openbox_download_sources "$1/$RELEASE_MANIFEST_NAME" | awk '{print $2}'); do
+    rm -f "$RELEASE_MANIFEST" "$RELEASE_MANIFEST.sig"
+    fetch_to_file_probe "$_olr_url" "$RELEASE_MANIFEST" || { [ "$?" != 60 ] || return 1; continue; }
+    fetch_to_file_probe "$_olr_url.sig" "$RELEASE_MANIFEST.sig" || { [ "$?" != 60 ] || return 1; continue; }
+    RELEASE_TAG=$(openbox_verify_manifest "$RELEASE_MANIFEST" "$2") && return 0
+  done
+  return 1
+}
+
+openbox_release_asset() {
+  _ora_record=$(openbox_verify_manifest "$RELEASE_MANIFEST" "$RELEASE_TAG" "$1") || return 1
+  [ "${_ora_record#* }" = "$(openbox_file_size "$2")" ] &&
+    [ "${_ora_record%% *}" = "$(openbox_sha256 "$2")" ]
+}
+
+# 旧版和无验签工具的首装仅接受独立指纹、GitHub 直连或两个不同镜像的相同摘要。
+openbox_confirm_digest() {
+  if [ -n "${EXPECTED_SHA256:-}" ]; then
+    [ "$2" = "$EXPECTED_SHA256" ]
+    return $?
+  fi
+  [ -z "$RELEASE_VERIFIER" ] || return 0
+  [ "$CHANNEL" = direct ] && return 0
+  [ "${TRUSTED_FROM_DIRECT:-0}" = 1 ] && return 0
+  [ "$CHANNEL" = auto ] && [ "$TRUSTED_DIRECT_BROKEN" = 0 ] && return 0
+  _ocd_first=""
+  for _ocd_url in $(openbox_download_sources "$1" | awk '{print $2}'); do
+    [ "$_ocd_url" != "$1" ] || continue
+    _ocd_host=${_ocd_url#*://}
+    _ocd_host=${_ocd_host%%/*}
+    [ "$_ocd_host" != "$_ocd_first" ] || continue
+    fetch_to_file_probe "$_ocd_url" "$TMP_DL/.digest" || { [ "$?" != 60 ] || return 1; continue; }
+    valid_sha_file "$TMP_DL/.digest" || continue
+    [ "$(awk 'NR==1 { print tolower($1) }' "$TMP_DL/.digest")" = "$2" ] || return 1
+    [ -z "$_ocd_first" ] || return 0
+    _ocd_first="$_ocd_host"
+  done
+  return 1
+}
+# ---- openbox-release-signature:end ----
 
 openbox_init_adopted_source
 if [ -z "$LOCAL_PACKAGE" ]; then
@@ -1320,6 +1460,7 @@ fetch_to_file_probe() {
 # 校验文件(.sha256 / components.json):auto 模式下优先直连取作信任锚,不通或返回 HTML 时置
 # TRUSTED_DIRECT_BROKEN=1 后轮询内置镜像并严格校验格式;curl 60(缺 CA 证书)立即报错
 fetch_to_file_trusted() {
+  TRUSTED_FROM_DIRECT=0
   _ftt_url="$1"
   _ftt_out="$2"
   _ftt_kind="${3:-}"
@@ -1381,6 +1522,7 @@ fetch_to_file_trusted() {
       die "HTTPS 证书校验失败(curl 退出码 60，缺少 CA 证书或系统时间异常)。请先安装 ca-bundle / ca-certificates 或校准系统时间后重试。"
     fi
     if [ "$_ftt_rc" = "0" ] && valid_trusted_file "$_ftt_out" "$_ftt_kind"; then
+      [ "$_ftt_src" != direct ] || TRUSTED_FROM_DIRECT=1
       return 0
     fi
     [ "$_ftt_src" = "direct" ] && TRUSTED_DIRECT_BROKEN=1
@@ -1591,7 +1733,17 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 PACKAGE_PATH=""
+openbox_select_verifier
 if [ -n "$LOCAL_PACKAGE" ]; then
+  if [ -n "$RELEASE_VERIFIER" ]; then
+    openbox_load_release "" "${OPENBOX_INSTALL_VERSION:-}" "$(dirname "$LOCAL_PACKAGE")" &&
+      openbox_release_asset "${LOCAL_PACKAGE##*/}" "$LOCAL_PACKAGE" || die "本地安装包未通过签名清单校验，请将清单及 .sig 放在安装包旁。"
+  elif [ -n "$RELEASE_VERIFY_PUBLIC_KEY_HEX" ] && [ -z "$EXPECTED_SHA256" ]; then
+    die "本机无法验签，离线安装请用 --expected-sha256 指定独立核实的摘要。"
+  fi
+  if [ -n "$EXPECTED_SHA256" ]; then
+    [ "$EXPECTED_SHA256" = "$(openbox_sha256 "$LOCAL_PACKAGE")" ] || die "本地安装包与 --expected-sha256 不一致。"
+  fi
   info "使用本地安装包:${LOCAL_PACKAGE}"
   if [ -f "${LOCAL_PACKAGE}.sha256" ]; then
     info "校验本地 SHA256..."
@@ -1631,6 +1783,7 @@ if [ -n "$LOCAL_PACKAGE" ]; then
 else
   resolve_latest_tag_now
   set_asset_urls
+  openbox_load_release "${ASSET_URL%/*}" "$LATEST_TAG" || die "官方 Ed25519 发布清单缺失、签名无效或版本不匹配，已放弃安装。"
 
   # releases/latest/download/<资产> 是会动的指针:正文与 .sha256 是两次请求,中间只要
   # 发布了新版本,就会拿到"旧正文 + 新校验和",校验失败但两个文件其实都没坏。
@@ -1639,6 +1792,7 @@ else
     _dl_round=$((_dl_round + 1))
     fetch_to_file_trusted "$SHA_URL" "$TMP_DL/$ASSET.sha256.pre" sha || die "下载校验文件失败:$SHA_URL"
     _expected_sha=$(awk 'NR==1{print $1}' "$TMP_DL/$ASSET.sha256.pre" 2>/dev/null | tr 'A-F' 'a-f')
+    openbox_confirm_digest "$SHA_URL" "$_expected_sha" || die "安装包摘要与指定值不符或没有两个独立镜像确认。请使用 --direct 或 --expected-sha256 指定独立核实的摘要。"
     info "下载发布包:$ASSET"
     download_asset "$ASSET_URL" "$TMP_DL/$ASSET" "$_expected_sha" || die "下载安装包失败(已尝试所有可用来源):$ASSET_URL"
     fetch_to_file_trusted "$SHA_URL" "$TMP_DL/$ASSET.sha256" sha || die "下载校验文件失败:$SHA_URL"
@@ -1658,6 +1812,9 @@ else
     die "系统缺少 sha256sum/shasum,无法校验安装包完整性。"
   fi
 
+  if [ -n "$RELEASE_VERIFIER" ]; then
+    openbox_release_asset "$ASSET" "$TMP_DL/$ASSET" || die "安装包名称、大小或摘要与官方签名清单不符。"
+  fi
   info "校验 SHA256..."
   # 下面这行故意不给 $SHA_ARGS 加引号:shasum 分支需要拆成两个参数(-a 256),
   # 引号会把它们粘成一个非法参数。

@@ -5,13 +5,13 @@ const port = readFileSync('/opt/open-box/data/panel-port', 'utf8').trim()
 const base = `http://127.0.0.1:${port}`
 const password = 'isolated-performance-fixture'
 const login = await fetch(`${base}/api/auth/${stage === 'seed' ? 'setup' : 'login'}`, {
-  method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password }),
+  method: 'POST', headers: { origin: base, 'content-type': 'application/json' }, body: JSON.stringify({ password }),
 })
 assert.equal(login.status, 200)
 const cookie = login.headers.get('set-cookie').split(';')[0]
 const api = async (path, method = 'GET', body) => {
   const response = await fetch(`${base}/api/openbox${path}`, {
-    method, headers: { cookie, 'content-type': 'application/json' },
+    method, headers: { origin: base, cookie, 'content-type': 'application/json' },
     ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(120000),
   })
   const value = await response.json()

@@ -1,6 +1,6 @@
 services:
   open-box:
-    image: ${OPENBOX_IMAGE:-open-box:0.1.346}
+    image: ${OPENBOX_IMAGE:?Set OPENBOX_IMAGE to the tag printed by docker load}
     restart: unless-stopped
     stop_grace_period: 30s
     logging:
@@ -8,6 +8,7 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+    security_opt: ["no-new-privileges:true"]
     cap_add: [NET_ADMIN, NET_RAW]
     devices: [/dev/net/tun:/dev/net/tun]
     sysctls:

@@ -6,12 +6,12 @@ help() {
  cat <<'HELP'
 Open-Box Docker 一键安装（新装默认端口 3036）
   sh install.sh [--ip 未占用的LAN地址]
-  sh install.sh --offline --image open-box:0.1.330 --ip 192.168.1.2
+  sh install.sh --offline --image open-box:X.Y.Z --ip 192.168.1.2
   sh install.sh --offline --archive 镜像.tar.gz --ip 192.168.1.2
 选项：
   --interface 网卡  --subnet 网段/CIDR  --gateway 主路由IP
   --driver macvlan|ipvlan  --network 网络名  --name 容器名
-  --port 3036  --dir /opt/open-box-docker  --version latest|v0.1.330
+  --port 3036  --dir /opt/open-box-docker  --version latest|vX.Y.Z
   --direct 强制仅直连 GitHub  --mirror [前缀] 内置镜像优先或指定单源镜像前缀
   --image 已加载镜像  --archive 离线镜像（必须附带同名.sha256）
   --offline 禁止下载；已有配置、数据、端口在重复安装时保留。
@@ -104,41 +104,86 @@ awk -v lan="$LAN_IP" -v gateway="$GATEWAY" -v subnet="$SUBNET" '
 ' || die 'IP、网段或网关不匹配；容器地址不能是网关、网络或广播地址。'
 if ip -o -4 addr show dev "$INTERFACE" | awk -v lan="$LAN_IP" '{split($4,a,"/");if(a[1]==lan)found=1} END{exit !found}'; then die '容器 IP 不能与宿主网卡 IP 相同。'; fi
 
-old_exists=0 old_running=false old_name= old_network= old_ip= old_disconnected=0 new_created=0 complete=0 TEMP= locked=0
+old_id= old_running=false old_name= old_network= old_ip= complete=0 TEMP= locked=0 config_tmp=
+cidfile="$DIR/.install.lock/replacement.cid"
+port_file="$DIR/data/panel-port"
+port_backup="$DIR/.install.lock/panel-port"
+port_snapshot=
+# Query by immutable ID. A signal may arrive after any Docker command and before
+# the next shell assignment, so the recovery path must read the actual state.
+restore_old() {
+ current=$(docker inspect --format '{{.Name}} {{.State.Running}} {{range $net, $_ := .NetworkSettings.Networks}}{{$net}} {{end}}' "$old_id") || return 1
+ current_name=${current%% *}
+ current=${current#* }
+ running=${current%% *}
+ networks=${current#* }
+ restored=0
+ case " $networks " in
+  *" $old_network "*) ;;
+  *) docker network connect --ip "$old_ip" "$old_network" "$old_id" || restored=1 ;;
+ esac
+ if [ "$current_name" != "/$NAME" ]; then docker rename "$old_id" "$NAME" || restored=1; fi
+ if [ "$old_running" = true ] && [ "$running" != true ]; then docker start "$old_id" >/dev/null || restored=1; fi
+ return "$restored"
+}
 cleanup() {
  code=$?
- trap - EXIT HUP INT TERM
- if [ "$complete" = 0 ]; then
-  rm -f "$CONFIG.tmp" 2>/dev/null || true
-  removed_new=0
-  if [ "$new_created" = 1 ] && [ "$(docker inspect --format '{{index .Config.Labels "com.openbox.install-dir"}}' "$NAME" 2>/dev/null || true)" = "$DIR" ]; then
-   docker rm -f "$NAME" >/dev/null 2>&1 || true
-   removed_new=1
+ trap - EXIT
+ trap '' HUP INT TERM
+ if [ "$locked" = 1 ]; then
+  if [ "$complete" = 0 ]; then
+   [ -z "$config_tmp" ] || rm -f "$config_tmp" 2>/dev/null || true
+   # A failed docker run can still have created a container. Never remove an
+   # incumbent by name, even when the same directory and labels are reused.
+   if [ -s "$cidfile" ]; then
+    cid=$(cat "$cidfile" 2>/dev/null || true)
+    if [ "${#cid}" = 64 ] && [ "$cid" != "$old_id" ]; then
+     case "$cid" in
+      *[!a-f0-9]*) ;;
+      *) docker rm -f "$cid" >/dev/null 2>&1 || printf '清理新容器 %s 失败，请核对容器状态。\n' "$cid" >&2 ;;
+     esac
+    fi
+   fi
+   # The entrypoint updates the shared volume before startup can fail. Restore
+   # this separately from install.env, even when the old container was stopped.
+   case "$port_snapshot" in
+    present) mv -f "$port_backup" "$port_file" || printf '恢复面板端口失败，请检查备份 %s。\n' "$port_backup" >&2 ;;
+    absent) rm -f "$port_file" || printf '清理面板端口失败，请检查 %s。\n' "$port_file" >&2 ;;
+   esac
+   if [ -n "$old_name" ]; then
+    if restore_old; then
+     printf '新容器未完成启动，已恢复原容器；配置与数据卷保留。\n' >&2
+    else
+     printf '原容器 %s 恢复不完整，请检查网络和运行状态。\n' "$old_id" >&2
+    fi
+   fi
   fi
-  if [ -n "$old_name" ]; then
-   if [ "$old_disconnected" = 1 ]; then docker network connect --ip "$old_ip" "$old_network" "$old_name" || true; fi
-   docker rename "$old_name" "$NAME" || true
-   [ "$old_running" != true ] || docker start "$NAME" >/dev/null || true
-   printf '新容器未完成启动，已尝试恢复原容器；配置与数据卷保留。\n' >&2
-  elif [ "$removed_new" = 1 ]; then
-   printf '新容器未完成启动，已清理失败容器；配置与数据卷保留。\n' >&2
-  fi
+  if [ "$complete" = 1 ] || [ -z "$port_snapshot" ]; then rm -f "$port_backup" 2>/dev/null || true; fi
+  rm -f "$cidfile" 2>/dev/null || true
+  rmdir "$DIR/.install.lock" 2>/dev/null || true
  fi
  [ -z "$TEMP" ] || rm -rf "$TEMP"
- [ "$locked" = 0 ] || rmdir "$DIR/.install.lock" 2>/dev/null || true
  exit "$code"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$DIR/.install.lock" 2>/dev/null || die '此目录已有安装任务；确认没有任务运行后再清理 .install.lock。'
 locked=1
-if docker container inspect "$NAME" >/dev/null 2>&1; then
- owner=$(docker inspect --format '{{index .Config.Labels "com.openbox.install-dir"}}' "$NAME")
+# An inspect failure alone does not mean the name is free.
+containers=$(docker container ls --all --no-trunc --format '{{.ID}} {{.Names}}') || die '无法查询现有容器，已停止安装。'
+old_id=$(printf '%s\n' "$containers" | awk -v name="$NAME" '$2 == name {print $1; exit}')
+# A new name and IP can coexist on the network, but must not share an active
+# installer's database. Stopped recovery copies do not write to the volume.
+active_names=$(docker container ls --filter "label=com.openbox.install-dir=$DIR" --format '{{.Names}}') || die '无法确认安装目录的使用状态，已停止安装。'
+for active_name in $active_names; do
+ [ "$active_name" = "$NAME" ] || die "容器 ${active_name} 正在使用此安装目录。升级请沿用 --name ${active_name}，另装实例请用 --dir 指定独立目录。"
+done
+if [ -n "$old_id" ]; then
+ owner=$(docker inspect --format '{{index .Config.Labels "com.openbox.install-dir"}}' "$old_id")
  [ "$owner" = "$DIR" ] || die "同名容器 $NAME 不属于此安装目录；请用 --name 另选名称。"
- old_exists=1
- old_running=$(docker inspect --format '{{.State.Running}}' "$NAME")
- old_network=$(docker inspect --format '{{index .Config.Labels "com.openbox.network"}}' "$NAME")
- old_ip=$(docker inspect --format '{{index .Config.Labels "com.openbox.ip"}}' "$NAME")
+ old_running=$(docker inspect --format '{{.State.Running}}' "$old_id")
+ old_network=$(docker inspect --format '{{index .Config.Labels "com.openbox.network"}}' "$old_id")
+ old_ip=$(docker inspect --format '{{index .Config.Labels "com.openbox.ip"}}' "$old_id")
 fi
 download_sources() {
  if [ "$CHANNEL" = "mirror" ] && [ -n "$MIRROR_PREFIX" ]; then
@@ -308,32 +353,42 @@ else
  docker network create -d "$DRIVER" -o "parent=$INTERFACE" --subnet "$SUBNET" --gateway "$GATEWAY" "$NETWORK" >/dev/null
 fi
 mkdir -p "$DIR/etc" "$DIR/data"
-if [ "$old_exists" = 1 ]; then
- [ "$old_running" != true ] || docker stop -t 30 "$NAME" >/dev/null
+if [ -n "$old_id" ]; then
  old_name="$NAME-previous-$$"
- docker rename "$NAME" "$old_name"
+ [ "$old_running" != true ] || docker stop -t 30 "$old_id" >/dev/null
+ docker rename "$old_id" "$old_name"
  # A stopped container still reserves its static IP. Free it for replacement.
- docker network disconnect "$old_network" "$old_name"
- old_disconnected=1
+ docker network disconnect "$old_network" "$old_id"
+fi
+if [ -f "$port_file" ]; then
+ cp -p "$port_file" "$port_backup" || die "无法备份已保存的面板端口。"
+ port_snapshot=present
+else
+ port_snapshot=absent
 fi
 printf '启动 Open-Box，地址 http://%s:%s\n' "$LAN_IP" "$PANEL_PORT"
-new_created=1
-docker run -d --pull never --name "$NAME" --restart unless-stopped --stop-timeout 30 \
+docker run -d --cidfile "$cidfile" --pull never --name "$NAME" --restart unless-stopped --stop-timeout 30 \
  --label "com.openbox.install-dir=$DIR" --label "com.openbox.network=$NETWORK" --label "com.openbox.ip=$LAN_IP" \
- --network "$NETWORK" --ip "$LAN_IP" --cap-add NET_ADMIN --cap-add NET_RAW --device /dev/net/tun:/dev/net/tun \
+ --network "$NETWORK" --ip "$LAN_IP" --security-opt no-new-privileges:true --cap-add NET_ADMIN --cap-add NET_RAW --device /dev/net/tun:/dev/net/tun \
  --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv4.conf.all.send_redirects=0 --sysctl net.ipv4.conf.default.send_redirects=0 \
  --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
  -e "TZ=${TZ:-Asia/Shanghai}" -e "OPENBOX_PANEL_PORT=$PANEL_PORT" \
  -v "$DIR/etc:/opt/open-box/etc" -v "$DIR/data:/opt/open-box/data" "$IMAGE" >/dev/null
+new_id=$(cat "$cidfile") || die "无法读取新容器 ID。"
+[ "${#new_id}" = 64 ] && [ "$new_id" != "$old_id" ] || die "新容器 ID 无效。"
 ready=0 count=0
 while [ "$count" -lt 30 ]; do
- if docker exec "$NAME" curl -fsS --max-time 2 "http://127.0.0.1:$PANEL_PORT/api/health" >/dev/null 2>&1; then ready=1; break; fi
+ if docker exec "$new_id" curl -fsS --max-time 2 "http://127.0.0.1:$PANEL_PORT/api/health" >/dev/null 2>&1; then ready=1; break; fi
  count=$((count+1)); sleep 1
 done
 [ "$ready" = 1 ] || die "启动失败，请查看 docker logs ${NAME}。"
 umask 077
-printf '%s\n' "NAME=$NAME" "NETWORK=$NETWORK" "DRIVER=$DRIVER" "INTERFACE=$INTERFACE" "SUBNET=$SUBNET" "GATEWAY=$GATEWAY" "LAN_IP=$LAN_IP" "PANEL_PORT=$PANEL_PORT" "IMAGE=$IMAGE" > "$CONFIG.tmp"
-mv "$CONFIG.tmp" "$CONFIG"
+config_tmp=$(mktemp "$DIR/.install.env.XXXXXX")
+printf '%s\n' "NAME=$NAME" "NETWORK=$NETWORK" "DRIVER=$DRIVER" "INTERFACE=$INTERFACE" "SUBNET=$SUBNET" "GATEWAY=$GATEWAY" "LAN_IP=$LAN_IP" "PANEL_PORT=$PANEL_PORT" "IMAGE=$IMAGE" > "$config_tmp"
+trap '' HUP INT TERM
+mv "$config_tmp" "$CONFIG"
+config_tmp=
 complete=1
-[ -z "$old_name" ] || docker rm "$old_name" >/dev/null
-printf '\n安装完成：http://%s:%s\n查看密码：docker exec %s open-box password\n配置目录：%s\n' "$LAN_IP" "$PANEL_PORT" "$NAME" "$DIR"
+trap 'exit 1' HUP INT TERM
+[ -z "$old_name" ] || docker rm "$old_id" >/dev/null || printf '警告：旧容器 %s 清理失败，请手动删除。\n' "$old_name" >&2
+printf '\n安装完成：http://%s:%s\n密码状态：docker exec %s open-box password\n配置目录：%s\n' "$LAN_IP" "$PANEL_PORT" "$NAME" "$DIR"

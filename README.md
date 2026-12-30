@@ -38,6 +38,7 @@ Open-Box 分两部分：**路由器端**装在路由器 / 主机上，是一体�
 7. [网速提升10倍！ 提前杀死比赛？Open-Box 重构 负载均衡 + 带宽择优，Youtube 双 8K60帧无压](https://youtu.be/qQhOoUOWe70)
 8. [之前更快，现在更稳！ 延时 x 带宽 x 抖动 + 业务择优 的  Open-Box 的大更新](https://youtu.be/_Y2VeP4fYkk)
 9. [Sing-Box + Mihomo 双核引擎，Open-Box 自我进化，性能拔尖，内存骤降！](https://youtu.be/m4JrFPYdEMk)
+10. [AnGe-Panel v2.78 开放生态：对接 Open-Box + AI 智能管理书签 + OIDC 登录 + 批量修改 + 插件上架 Chrome 商店](https://youtu.be/VuIoetkET88)
 
 ## 推荐服务
 
@@ -141,7 +142,7 @@ Open-Box 分两部分：**路由器端**装在路由器 / 主机上，是一体�
 - **导出与导入**：把目标分流、节点组、DNS、面板设置打成一个文件，可选带上订阅和节点（含登录模式加密凭证）、链式代理、终端分流、共享网络；新设备导入后重启内核即可。文件不含面板密码。
 - **流量统计**：按终端设备、节点和访问目标查看每日流量与小时钻取。
 - **内容过滤规则恢复**：在「客户端 → 内容过滤」点击“恢复默认”，可离线恢复三份内置规则；保留用户自己添加的规则，恢复后在手机端同步。
-- **内置规则数据库**：完整安装包自带 GeoSite / GeoIP 数据，首次安装和启动无需单独下载规则数据库。v0.1.526 已核对并同步 2026-12-22 UTC 的数据（2,041 份 GeoSite、261 份 GeoIP，提交 `0683769f`），支持按简体中文、繁体中文和英文说明（含 `@ads`、`@cn`、`@!cn` 等属性子集）搜索。
+- **内置规则数据库**：完整安装包自带 GeoSite / GeoIP 数据，首次安装和启动无需单独下载规则数据库。v0.1.527 已核对并同步 2026-12-30 UTC 的数据（2,064 份 GeoSite、261 份 GeoIP，提交 `3140c6bc`），支持按简体中文、繁体中文和英文说明（含 `@ads`、`@cn`、`@!cn` 等属性子集）搜索。
 - **组件升级**：Open-Box 程序、`sing-box` / `mihomo` 双内核和 GeoSite / GeoIP 数据统一从本仓库 Release 获取；检查与下载自动优先直连 GitHub 并在不通时回退内置镜像，无需手动切换通道。升级前校验本地版本和文件完整性，版本一致且文件正常时直接复用不重复下载；完整安装包始终包含全部组件，新安装无需另行下载规则数据库。
 - **LuCI 兜底页**：面板打不开时，可以从路由器的“服务 → Open-Box”页面启停服务、恢复直连或卸载。
 
@@ -168,11 +169,24 @@ SSH 以 root 登录 OpenWrt 路由器后执行（脚本内部会自动优先直�
 curl -fsSL https://raw.githubusercontent.com/liandu2024/Open-Box/main/scripts/install.sh | sh
 ```
 
-如 GitHub 无法直连，可通过内置镜像拉取脚本（若 `ghfast.top` 不通，可将前缀替换为 `https://gh-proxy.com/` 或 `https://gh.llkk.cc/`；无 `curl` 可将 `curl -fsSL` 改为 `wget -qO-`）：
+GitHub 无法直连时，先在可信设备从 [GitHub Releases](https://github.com/liandu2024/Open-Box/releases/latest) 下载同一版本的 `install.sh` 和对应架构完整包的 `.sha256`。将脚本复制到路由器，单独核对校验文件第一列的 64 位摘要。不要直接执行陌生镜像返回的脚本，也不要用下载包的同一个镜像提供的摘要充当独立校验。
+
+1. 将下方 `TAG` 和 `EXPECTED` 替换为已核实的版本号和完整包 SHA256。
+2. 在路由器上运行已确认来源的脚本。`--mirror` 可指定镜像前缀，也可省略前缀让脚本轮询内置镜像。
 
 ```sh
-curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/liandu2024/Open-Box/main/scripts/install.sh | sh
+TAG='vX.Y.Z'
+EXPECTED='从可信来源独立取得的64位十六进制摘要'
+OPENBOX_INSTALL_VERSION="$TAG" sh install.sh --mirror https://ghfast.top --expected-sha256 "$EXPECTED"
 ```
+
+也可在已核实 `install.sh` 来源的前提下，使用内置镜像自动下载并校验。
+
+```sh
+sh install.sh --mirror
+```
+
+对启用签名的发行版，支持 Ed25519 的 OpenSSL 3 会先校验官方签名，`--expected-sha256` 会额外核对完整包。没有可用的验签工具时，脚本只接受 GitHub 直连摘要、两个不同镜像一致的摘要或指定的独立摘要。开发版若尚未配置官方公钥，会明确提示兼容校验。仅支持 `wget` 的设备可用 `wget -qO-` 代替 `curl -fsSL`。
 
 安装过程中会问一次面板端口（默认 **3036**，直接回车即可）。端口会先检查是否可用——被别的程序占用、或与 Open-Box 自己和系统的端口冲突时，会说明原因并让你重填。也可以用 `--port` 直接指定，例如将末尾的 `| sh` 改为 `| sh -s -- --port 3080`。装完之后还能改，见[修改面板端口](#修改面板端口)。
 
@@ -194,7 +208,7 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/liandu2024/Open-
 sh install.sh --file /opt/open-box-<版本>-linux-<架构>.tar.gz
 ```
 
-脚本会跳过联网下载与软件源更新，自动校验架构与同目录 `.sha256`（若存在），且不会删除原安装包。
+脚本会跳过联网下载与软件源更新，自动校验架构与同目录 `.sha256`（若存在），且不会删除原安装包。使用启用签名的安装脚本时，请保留包的原文件名，并将同版本的 `open-box-release-manifest.json` 和 `open-box-release-manifest.json.sig` 放在包旁。设备缺少可用验签工具时，请追加 `--expected-sha256 "$EXPECTED"`，摘要按上面的步骤独立取得。
 
 #### Debian / Ubuntu
 
@@ -204,7 +218,7 @@ sh install.sh --file /opt/open-box-<版本>-linux-<架构>.tar.gz
 
 - 没有 LuCI 页面，也没有 dnsmasq 分流模式——DNS 只有「防火墙劫持」和「关闭」两种；本机用 systemd-resolved 的话它的上游查询同样会被内核接管，不需要改 resolved 的配置。
 - 防火墙由你自己管理：脚本不会写任何放行规则。装了 ufw / firewalld 之类的话，要自己放行面板端口，以及（作为旁路由时）局域网到本机的转发。
-- 面板以 root 运行、使用 HTTP，密码保存在本机数据库里（便于 root 找回）。**不要把面板端口暴露到公网**；需要远程访问时请走 VPN、SSH 隧道或带 TLS 的反向代理，并限制来源地址。
+- 面板以 root 运行，默认使用 HTTP。面板密码仅保存哈希，忘记密码时可用 root 权限[重置密码](#忘记面板密码)。**不要把面板端口暴露到公网**。需要远程访问时请走 VPN、SSH 隧道或带 TLS 的反向代理，并限制来源地址。
 - 内核启动时会打开 IP 转发（`net.ipv4.ip_forward=1`，原来关着的话停止时关回去），这样局域网终端把网关 / DNS 指向这台机器就能走它分流；只给本机用的话不用管。
 - 排障看 `journalctl -u openbox -u openbox-panel`；紧急恢复直连 `systemctl stop openbox`。
 
@@ -221,45 +235,28 @@ sh install.sh --file /opt/open-box-<版本>-linux-<架构>.tar.gz
 
 ### 忘记面板密码
 
-面板密码保存在路由器上，能以 root 登上路由器就能查到，**不需要重装，也不会丢失订阅和规则**。两个地方可以看：
+LuCI「服务 → Open-Box → 密码状态」、SSH 菜单第 1 项和 `open-box password` 都只显示密码是否已设置。忘记密码时，以 root 登录 SSH，执行以下命令并按提示输入两次新密码。输入时不回显，也不会将密码写入命令历史。
 
-**1. LuCI 页面**：路由器管理界面 → 服务 → Open-Box，页面顶部「完整管理请到 Open-Box 面板：」那一行，面板地址后面直接显示 `密码: xxxx`。刚升级完看不到的话，退出 LuCI 重新登录一次。
-
-**2. SSH 命令**：SSH 登上路由器后运行 `open-box`，选 `1`：
-
-```text
-root@OpenWrt:~# open-box
-
-Open-Box v0.1.216
-  1) 当前密码
-  2) 重新启动
-  3) 检查升级
-  4) 卸载
-  5) 退出
-请选择 [1-5]: 1
-
-  面板地址: http://192.168.1.1:3036
-  当前密码: ********
+```sh
+open-box password --reset
 ```
 
-只想要密码本身可以直接运行 `open-box password`；`open-box check` 检查有没有新版本，`open-box update` 直接升级，`open-box restart` 重启内核和面板，`open-box uninstall` 卸载。
+重置会注销原有面板会话，保留订阅、规则和其他配置。也可以用 `open-box password --clear` 清除密码，随后任何能访问面板的人都可以首次设置密码。请先限制面板访问范围，再立即完成设置。仍能登录时，可直接在面板「设置」页修改密码。
 
-以上两个入口从 **v0.1.210** 开始提供。更早的版本先通过 SSH 执行下面「升级」一节的命令升到最新版（升级会保留密码、订阅和规则），升级完成后 `open-box` 命令就可以用了。
-
-查到密码后想换一个：登录面板，在「设置」页点「修改密码」。
+`open-box check` 检查新版本，`open-box update` 直接升级，`open-box restart` 重启内核和面板，`open-box uninstall` 卸载。
 
 ### 升级
 
-面板中可以从“设置 → 后端设置”检查更新，也可以通过 SSH 执行（OpenWrt 与 Debian / Ubuntu 同一条命令，脚本内部自动优先直连并按需回退内置镜像）：
+可在面板“设置 → 后端设置”检查更新，或用 SSH 运行已安装的升级脚本。OpenWrt 与 Debian / Ubuntu 使用同一条命令，默认优先直连并按需回退到内置镜像。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/liandu2024/Open-Box/main/scripts/update.sh | sh
+sh /opt/open-box/update.sh
 ```
 
-如 GitHub 无法直连，可通过镜像拉取：
+需要优先使用内置镜像时，运行以下命令。启用签名的版本会用已安装的面板先验签，再校验下载的内容。首次从旧版迁移时，请在可信设备从官方 Release 获取并核实 `update.sh`，复制到安装目录以外的路径后再执行，避免直接运行镜像返回的脚本。
 
 ```sh
-curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/liandu2024/Open-Box/main/scripts/update.sh | sh
+sh /opt/open-box/update.sh --mirror
 ```
 
 升级会保留订阅、规则和面板密码，并校验 Open-Box、`sing-box` / `mihomo` 双内核和 GeoSite / GeoIP 组件。相同且完整的组件直接复用，只有变化、缺失或损坏的组件才会从本仓库 Release 下载。
@@ -269,29 +266,29 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/liandu2024/Open-
 如果升级后面板或内核异常，可以用下面的命令回退：脚本会到 GitHub 查当前版本之前最近的正式 Release（直连不通自动回退内置镜像），重新下载那一版的完整安装包装回去。路由器本机不保留旧版备份，所以回退需要能访问 GitHub 或内置镜像；订阅、规则、面板密码等数据目录不会被动：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/liandu2024/Open-Box/main/scripts/update.sh | sh -s -- --rollback
+sh /opt/open-box/update.sh --rollback
 ```
 
-如 GitHub 无法直连，可通过镜像拉取：
+如 GitHub 无法直连，可优先使用内置镜像。
 
 ```sh
-curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/liandu2024/Open-Box/main/scripts/update.sh | sh -s -- --rollback
+sh /opt/open-box/update.sh --rollback --mirror
 ```
 
-命令会自动识别路由器架构，下载上一个版本的完整安装包，先校验 SHA256，再替换当前文件；校验或替换失败会保留现有安装。
+命令会自动识别路由器架构，下载上一个版本的完整安装包，校验后再替换当前文件。启用验签时，只有带有效签名的版本才能回退。校验或替换失败会保留现有安装。
 
 ### 卸载
 
-默认停止服务并保留订阅和配置数据（国内无法直连 GitHub 时，同样可在 `https://raw...` 前加 `https://ghfast.top/`）：
+以 root 身份运行本机已安装的卸载脚本。脚本会停止服务，默认保留 `/opt/open-box/data` 中的订阅和配置数据。终端询问是否保留时，按回车即可。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/liandu2024/Open-Box/main/scripts/uninstall.sh | sh
+sh /opt/open-box/uninstall.sh
 ```
 
-连数据一起删除：
+若要连同数据库、订阅和规则集一起删除，请先备份需要保留的数据，再运行以下命令。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/liandu2024/Open-Box/main/scripts/uninstall.sh | sh -s -- --purge
+sh /opt/open-box/uninstall.sh --purge
 ```
 
 ## 客户端
