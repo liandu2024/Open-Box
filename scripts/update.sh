@@ -3235,9 +3235,12 @@ if [ "$ROLLBACK_MODE" = "0" ] && [ -n "$EXPECT_VERSION" ] && [ -n "$OLD_VERSION"
   exit 0
 fi
 
-# 显式指纹只是附加约束，不替代正式发布、历史回退或用户指定完整包时的验签。
+# 已启用验签的安装或在线回退绝不降级；无 OpenSSL 3 的旧版（未声明 ed25519-v1）
+# 允许按完整包兼容校验（GitHub 直连 / 双独立镜像 / --expected-sha256）完成一次性跨代升级。
 if [ -z "$RELEASE_VERIFIER" ] &&
-   { [ -n "$RELEASE_VERIFY_PUBLIC_KEY_HEX" ] || [ -n "$EXPECTED_SHA256" ] || [ "$ROLLBACK_MODE" = 1 ]; }; then
+   { [ "$ROLLBACK_MODE" = 1 ] ||
+     { [ -f "$INSTALL_ROOT/meta.json" ] &&
+       grep -Eq '"releaseVerifier"[[:space:]]*:[[:space:]]*"ed25519-v1"' "$INSTALL_ROOT/meta.json"; }; }; then
   die "缺少官方 Ed25519 验签公钥或工具，不能继续升级或回退。"
 fi
 if ! openbox_load_release "${ASSET_URL%/*}" "$EXPECT_VERSION"; then
@@ -3429,7 +3432,7 @@ while :; do
   fetch_to_file_trusted "$SHA_URL" "$TMP_DL/$ASSET.sha256.pre" sha || die "下载校验文件失败:${SHA_URL}。现有安装未改动。"
   _pre_sha=$(awk 'NR==1{print $1}' "$TMP_DL/$ASSET.sha256.pre" 2>/dev/null | tr 'A-F' 'a-f')
   [ -z "$EXPECTED_SHA256" ] || [ "$_pre_sha" = "$EXPECTED_SHA256" ] || die "发布包摘要与 --expected-sha256 不一致，已放弃升级。"
-  openbox_confirm_digest "$SHA_URL" "$_pre_sha" || die "无法从两个独立镜像确认完整包摘要，请改用 --direct 或安装 OpenSSL 3。"
+  openbox_confirm_digest "$SHA_URL" "$_pre_sha" || die "无法从两个独立镜像确认完整包摘要，请改用 --direct、--expected-sha256 或安装 OpenSSL 3（openssl-util）。"
   check_cancel_and_abort
 
   info "下载发布包:$ASSET"
