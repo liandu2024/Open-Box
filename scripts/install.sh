@@ -459,7 +459,7 @@ check_memory() {
 check_existing_install() {
   [ -e "$INSTALL_ROOT" ] || return 0
   leftover=""
-  for entry in "$INSTALL_ROOT"/*; do
+  for entry in "$INSTALL_ROOT"/* "$INSTALL_ROOT"/.[!.]*; do
     [ -e "$entry" ] || continue
     base=$(basename -- "$entry")
     [ "$base" = "data" ] && continue
@@ -471,6 +471,13 @@ check_existing_install() {
     # 清掉接着装(保留 data/),不然只能先卸载——而报错里说的是「重新运行安装脚本」
     if [ "$PLATFORM" = "systemd" ]; then _cei_svc=/etc/systemd/system/openbox-panel.service; else _cei_svc=/etc/init.d/openbox-panel; fi
     if [ ! -e "$_cei_svc" ]; then
+      # 目录里完全没有 Open-Box 的安装产物时,可能只是用户自己放在这里的文件(如备份、compose 文件),
+      # 不能当成上次未完成的安装直接清空;宁可明确报错请用户确认,也不要误删。
+      _cei_ob_owned=0
+      for _m in meta.json uninstall.sh openwrt panel debian bin/openbox-panel bin/sing-box; do
+        if [ -e "$INSTALL_ROOT/$_m" ]; then _cei_ob_owned=1; break; fi
+      done
+      [ "$_cei_ob_owned" = "1" ] || die "$INSTALL_ROOT 非空且没有 Open-Box 安装标记(可能是用户自建文件),为避免误删已中止安装;请先备份并手动清理该目录。"
       info "检测到上次没装完的残留($INSTALL_ROOT 里有文件,却没有 $_cei_svc),清理后重新安装(保留 data/)。"
       for entry in "$INSTALL_ROOT"/* "$INSTALL_ROOT"/.[!.]*; do
         [ -e "$entry" ] || continue
@@ -2013,9 +2020,15 @@ fi
 
 # 命令行 open-box:SSH 登上路由器后敲 open-box,看面板密码 / 检查升级(忘了密码的人靠它找回)。
 # OpenWrt 放 /usr/bin,Debian 放 /usr/local/bin(CLI_LINK)。不覆盖别人放在那里的真文件;建不了只警告,不影响安装
-if [ -f "$INSTALL_ROOT/openwrt/bin/open-box" ] && { [ ! -e "$CLI_LINK" ] || [ -L "$CLI_LINK" ]; }; then
+if [ -f "$INSTALL_ROOT/openwrt/bin/open-box" ]; then
   chmod +x "$INSTALL_ROOT/openwrt/bin/open-box" 2>/dev/null || true
-  ln -sf "$INSTALL_ROOT/openwrt/bin/open-box" "$CLI_LINK" || warn "无法创建 $CLI_LINK(不影响面板;需要时可直接运行 $INSTALL_ROOT/openwrt/bin/open-box)。"
+  if [ ! -e "$CLI_LINK" ] && [ ! -L "$CLI_LINK" ]; then
+    ln -sf "$INSTALL_ROOT/openwrt/bin/open-box" "$CLI_LINK" || warn "无法创建 $CLI_LINK(不影响面板;需要时可直接运行 $INSTALL_ROOT/openwrt/bin/open-box)。"
+  elif [ -L "$CLI_LINK" ] && [ "$(readlink "$CLI_LINK" 2>/dev/null)" = "$INSTALL_ROOT/openwrt/bin/open-box" ]; then
+    : # 已经指向当前安装目录的软链接,无需重复覆盖
+  else
+    warn "$CLI_LINK 已存在且不属于 Open-Box,保留原文件/链接不覆盖(不影响面板;需要时可直接运行 $INSTALL_ROOT/openwrt/bin/open-box)。"
+  fi
 fi
 
 # ---------- LuCI 三文件(只有 OpenWrt 有 LuCI) ----------
