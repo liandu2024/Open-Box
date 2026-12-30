@@ -8,10 +8,25 @@ DIR=$(CDPATH= cd -- "${2:?Expected release directory}" && pwd)
 case "$ARCH" in x64) PLATFORM=linux/amd64;; arm64) PLATFORM=linux/arm64;; *) echo 'Expected x64 or arm64' >&2; exit 1;; esac
 ASSET=open-box-linux-$ARCH.tar.gz
 if command -v sha256sum >/dev/null 2>&1; then
- (cd "$DIR" && sha256sum -c "$ASSET.sha256")
+ SUM_TOOL="sha256sum"
 else
- (cd "$DIR" && shasum -a 256 -c "$ASSET.sha256")
+ SUM_TOOL="shasum -a 256"
 fi
+# sha256sum -c 只校验清单里列出的条目:若 .sha256 里列的是别的文件(或条目缺失/重复),
+# 它照样返回 0,而这里真正解包构建的是 $ASSET。必须核对 $ASSET 自身那一行的摘要。
+expected=$(LC_ALL=C awk -v f="$ASSET" '
+ NF == 0 { next }
+ {
+  if (NF != 2) next
+  n = $2; sub(/^\*/, "", n)
+  if (n != f || length($1) != 64 || $1 ~ /[^0-9a-fA-F]/) next
+  if (++found > 1) exit 1
+  print tolower($1)
+ }
+ END { if (found != 1) exit 1 }
+' "$DIR/$ASSET.sha256") || { echo "Missing, duplicate or invalid SHA256 entry for $ASSET" >&2; exit 1; }
+actual=$( (cd "$DIR" && $SUM_TOOL "$ASSET") | awk '{print tolower($1)}') || { echo "Cannot hash $ASSET" >&2; exit 1; }
+[ -n "$actual" ] && [ "$actual" = "$expected" ] || { echo "SHA256 mismatch for $ASSET" >&2; exit 1; }
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT HUP INT TERM
 mkdir "$STAGE/root"
