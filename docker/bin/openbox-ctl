@@ -3,14 +3,37 @@
 ROOT=/opt/open-box
 OPENBOX_ROOT="$ROOT"
 . "$ROOT/openwrt/bin/openbox-kernel"
-PID=/tmp/openbox-core.pid
-SUP=/tmp/openbox-supervisor.pid
+PID="${OPENBOX_CORE_PID_FILE:-/tmp/openbox-core.pid}"
+SUP="${OPENBOX_SUPERVISOR_PID_FILE:-/tmp/openbox-supervisor.pid}"
+LOCK="${OPENBOX_CTL_LOCK_DIR:-/tmp/openbox-ctl.lock}"
 ENABLED="$ROOT/data/container-autostart"
-LOG=/tmp/openbox-core.log
-alive() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+LOG="${OPENBOX_CORE_LOG:-/tmp/openbox-core.log}"
+pid_from_file() {
+ [ -s "$1" ] || return 1
+ _p=$(cat "$1" 2>/dev/null) || return 1
+ case "$_p" in ''|*[!0-9]*) return 1 ;; esac
+ [ "$_p" -gt 1 ] || return 1
+ printf '%s\n' "$_p"
+}
+alive() {
+ _p=$(pid_from_file "$1") || return 1
+ kill -0 "$_p" 2>/dev/null
+}
+# A supervisor pid file may survive SIGKILL/OOM and later point at a recycled pid.
+# Only signal a live process whose command line is actually a supervisor.
+sup_pid() {
+ _p=$(pid_from_file "$SUP") || return 1
+ kill -0 "$_p" 2>/dev/null || return 1
+ grep -q 'supervise' "/proc/$_p/cmdline" 2>/dev/null || return 1
+ printf '%s\n' "$_p"
+}
+write_pid() {
+ _w_tmp="$1.$$"
+ printf '%s\n' "$2" > "$_w_tmp" && mv -f "$_w_tmp" "$1"
+}
 stop() {
- if alive "$SUP"; then
-  supervisor=$(cat "$SUP")
+ supervisor=$(sup_pid || true)
+ if [ -n "$supervisor" ]; then
   kill "$supervisor" 2>/dev/null
   count=0
   while kill -0 "$supervisor" 2>/dev/null && [ "$count" -lt 20 ]; do sleep 1; count=$((count + 1)); done
@@ -18,8 +41,8 @@ stop() {
  fi
  rm -f "$SUP" "$PID"
 }
-start() {
- alive "$SUP" && return 0
+start_locked() {
+ [ -n "$(sup_pid || true)" ] && return 0
  openbox_kernel_ready || return 1
  # The panel kills the entire control-command process group on timeout.
  # Keep the long-lived supervisor and its children in a separate session.
@@ -30,15 +53,49 @@ start() {
  else
   "$0" supervise </dev/null >>"$LOG" 2>&1 &
  fi
- printf '%s\n' "$!" > "$SUP"
- count=0
- while [ "$count" -lt 8 ]; do
-  alive "$PID" && return 0
-  alive "$SUP" || break
-  sleep 1; count=$((count + 1))
- done
+  # The supervisor writes its own pid into $SUP (setsid may fork, so $! is not
+  # necessarily the supervisor pid). Wait up to 8s for the kernel pid file.
+  count=0
+  no_sup=0
+  while [ "$count" -lt 40 ]; do
+   alive "$PID" && return 0
+   if [ -n "$(sup_pid || true)" ]; then
+    no_sup=0
+   else
+    no_sup=$((no_sup + 1))
+    [ "$no_sup" -lt 5 ] || break
+   fi
+   sleep 0.2; count=$((count + 1))
+  done
  echo 'Kernel failed to start; check container logs' >&2
  return 1
+}
+# Serialize concurrent starts (e.g. panel requests overlapping entrypoint autostart)
+# with an atomic mkdir lock so only one supervisor can be spawned. The lock records
+# its owner pid so a lock left behind by a SIGKILLed caller is reclaimed instead of
+# wedging kernel control forever.
+start() {
+ count=0
+ while ! mkdir "$LOCK" 2>/dev/null; do
+  owner=$(cat "$LOCK/pid" 2>/dev/null || true)
+  case "$owner" in ''|*[!0-9]*) owner='' ;; esac
+  if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+   rm -f "$LOCK/pid" 2>/dev/null || true
+   rmdir "$LOCK" 2>/dev/null || true
+  elif [ "$count" -ge 150 ]; then
+   echo 'Timed out waiting for the kernel start lock' >&2
+   return 1
+  else
+   sleep 0.2
+   count=$((count + 1))
+  fi
+ done
+ printf '%s\n' "$$" > "$LOCK/pid"
+ _start_rc=0
+ start_locked || _start_rc=$?
+ rm -f "$LOCK/pid"
+ rmdir "$LOCK" 2>/dev/null || true
+ return "$_start_rc"
 }
 case "${1:-}" in
  start) start;;
@@ -49,21 +106,31 @@ case "${1:-}" in
  enabled) [ -f "$ENABLED" ];;
  status|running) if alive "$PID"; then echo running; else echo inactive; exit 3; fi;;
  supervise)
+  write_pid "$SUP" "$$"
   child=
   finish() {
    trap '' TERM INT
    [ -z "$child" ] || kill "$child" 2>/dev/null
    [ -z "$child" ] || wait "$child" 2>/dev/null
    "$ROOT/debian/bin/openbox-ctl" post-stop
-   rm -f "$PID" "$SUP"
+   # Only remove pid files still owned by this supervisor / its child, so a
+   # newer supervisor's pid files are never deleted on our way out.
+   if [ -n "$child" ] && [ "$(cat "$PID" 2>/dev/null)" = "$child" ]; then
+    rm -f "$PID"
+   fi
+   if [ "$(cat "$SUP" 2>/dev/null)" = "$$" ]; then
+    rm -f "$SUP"
+   fi
    exit 0
   }
   trap finish TERM INT
   while :; do
+   # Exit quietly if $SUP has been replaced by a newer supervisor.
+   [ "$(cat "$SUP" 2>/dev/null)" = "$$" ] || finish
    if "$ROOT/debian/bin/openbox-ctl" pre-start; then
     "$ROOT/openwrt/bin/openbox-kernel" &
     child=$!
-    printf '%s\n' "$child" > "$PID"
+    write_pid "$PID" "$child"
     wait "$child"
     code=$?
     echo "Kernel exited ($code); restarting in 2 seconds"
