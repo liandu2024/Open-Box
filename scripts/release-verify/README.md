@@ -5,7 +5,7 @@
 私有源码不推 GitHub，托管 CI 不会运行。提交或构建候选版本前，先在源码工作区执行：
 
 ```sh
-sh scripts/preflight.sh          # git diff --check、Go 测试、面板全部测试、ESLint、Go/JS 配置对照、vue-tsc
+sh scripts/preflight.sh          # git diff --check、Go 测试、面板全部测试、ESLint、Go/JS 配置对照、vue-tsc、:shared:desktopTest 及 :desktop:test（须有 JDK 21）
 sh scripts/preflight.sh --quick  # 跳过原生测试程序构建、额外脚本测试、vue-tsc 和 Kotlin 测试
 ```
 
@@ -29,6 +29,18 @@ sh scripts/preflight.sh --quick  # 跳过原生测试程序构建、额外脚本
 4. 每次构建或发版成功后，必须彻底清除构建缓存并读回复核归零（构建脚本默认在成功结尾执行；调试需保留时传 `OPENBOX_KEEP_BUILD_CACHE=1`）：清理项目 `.build-cache`（内核源码与编译缓存、Geo 临时缓存、Go 临时缓存、`tcp-dns-hotfix` 工作区、`client-engine`/`libbox`/`native-core` 缓存）、本机系统全局 Go 编译缓存（`go clean -cache` 并检查 `du -sh "$(go env GOCACHE)"`）、`$TMPDIR`（含 macOS `/var/folders/.../T/`）下 `openbox-*` / `ob-*` 测试与构建临时目录，以及 Docker 宿主 `192.168.3.21` 全部 buildx / builder 构建缓存（`docker buildx prune -a -f && docker builder prune -a -f`，并确认 `docker buildx du` 为 `0B`）。同时保留验收结论、必要日志、本机持久化工具链（如 `~/.local/share/go`、`~/.local/share/node`）、`panel/node_modules`、源码工作区与未提交修改，不要通过强制移除 Git 工作区清理构建文件。
 5. 清理后读回旧镜像 / 临时容器 / 备份清单，复核运行实例、配置摘要、PID 及面板 / 内核健康，记录实际回收空间。连接失败的环境明确记为未检查，补查完成前不得声称全部已清理。
 
+### 本轮临时目录和清理记录
+
+正式构建前启动受管终端，在其中完成 Geo 准备、打包、验收、发布和公开下载复核。仅本地升级验证去掉 `--release`。使用非交互流程时，可将 `"$SHELL"` 换成会按失败状态退出的验收脚本。
+
+```sh
+python3 scripts/release-verify/release_cleanup.py session --release -- "$SHELL"
+```
+
+该命令为本轮设置独立的 `TMPDIR`、`OUT`、`OPENBOX_GEO_BUNDLE_DIR` 和 `OPENBOX_RELEASE_WORKSPACE`。内核复用目录和临时候选包也放在本轮目录内。只在复核成功后以 `exit 0` 结束受管终端，失败时以 `exit 1` 退出保留现场。脚本用 `lsof` 核对占用，清理自建目录，向标准错误写入 JSON 记录。验收日志存放在本轮目录以外。只凭文件名前缀无法判定归属，其他历史目录列入未核对清单，按上面步骤检查。
+
+路由器构建会核对本机已知缓存目录和全局 Go 编译缓存。镜像构建及 `--release` 成功退出前还会核对 Docker 上下文与每个活动构建节点均指向 `192.168.3.21`，执行两项清理并读回 `buildx du`。请先选定指向该 IP 的已核实上下文。无法核实目标、命令报错或读回未归零时退出失败，不得记录为已完成。该检查不代替各环境的服务、实例和数据复核。
+
 ## 每次发版前：检查 YouTube 教程
 
 路由器端或客户端每次发版前，都检查[安格视界频道的最新视频](https://www.youtube.com/@Ange-Digital-Life/videos?hl=zh-CN)，不能只依赖面板的动态教程列表。
@@ -47,18 +59,20 @@ sh scripts/preflight.sh --quick  # 跳过原生测试程序构建、额外脚本
 先比较 `MetaCubeX/meta-rules-dat` 的 `sing` 分支与随包清单；有更新时下载、校验并冻结同一提交。不要用显式缓存目录绕过检查，网络失败不能视为“没有更新”。Geo 准备及分类更新应在提交源码和构建前完成：
 
 ```sh
-python3 scripts/bundle-geodata.py .build-cache/geodata
-node panel/scripts/gen-geo-catalog.mjs --geo-dir .build-cache/geodata
-python3 scripts/bundle-geodata.py .build-cache/geodata --check-current
-node panel/scripts/gen-geo-catalog.mjs --geo-dir .build-cache/geodata --check
+: "${OPENBOX_GEO_BUNDLE_DIR:?先进入上面的受管终端}"
+python3 scripts/bundle-geodata.py "$OPENBOX_GEO_BUNDLE_DIR" || exit 1
+export OPENBOX_GEO_MANIFEST_SHA256="$(shasum -a 256 "$OPENBOX_GEO_BUNDLE_DIR/manifest.json" | awk '{print $1}')"
+node panel/scripts/gen-geo-catalog.mjs --geo-dir "$OPENBOX_GEO_BUNDLE_DIR"
+python3 scripts/bundle-geodata.py "$OPENBOX_GEO_BUNDLE_DIR" --check-current
+node panel/scripts/gen-geo-catalog.mjs --geo-dir "$OPENBOX_GEO_BUNDLE_DIR" --check
 . scripts/singbox-tcp-dns-hotfix/versions.sh
-python3 scripts/check-geodata.py .build-cache/geodata panel/.tools/sing-box "$SINGBOX_UPSTREAM_VERSION"
+python3 scripts/check-geodata.py "$OPENBOX_GEO_BUNDLE_DIR" panel/.tools/sing-box "$SINGBOX_UPSTREAM_VERSION"
 node --test panel/scripts/geo-catalog.test.mjs
 ```
 
 Node 使用 24。生成器按该快照的文件清单生成分类，不再向另一个仓库取名单；保留已校对的简体、繁体、英文说明。新分类缺少说明时停止，先补齐 `GEO_NOTES_JSON`（格式见生成器），不能仅用分类名冒充说明。`@ads`、`@cn`、`@!cn`、`@telemetry` 等子集的组合说明也要能搜索。
 
-记录上游提交、时间、数量与变更情况。双架构路由器和本次更新的客户端均指定同一 `OPENBOX_GEO_BUNDLE_DIR`；Docker 使用对应路由器完整包。仅发布客户端也执行上面检查。路由器打包脚本会再次检查上游及分类版本。已发布版本的二进制不原地替换；Geo 更新进入下一次构建和新版本。
+冻结目录须在打包缓存之外，传递绝对路径和同一清单摘要，所有平台完成后再清理。正式客户端构建会再次校验上游、分类及快照文件。显式目录缺失时中止。记录上游提交、时间、数量与变更情况。双架构路由器和本次更新的客户端均指定同一 `OPENBOX_GEO_BUNDLE_DIR`；Docker 使用对应路由器完整包。仅发布客户端也执行上面检查。路由器打包脚本会再次检查上游及分类版本。已发布版本的二进制不原地替换；Geo 更新进入下一次构建和新版本。
 
 ## 发布说明与客户端下载
 
@@ -95,11 +109,11 @@ python3 scripts/release-verify/release-maintenance.py
 python3 scripts/release-verify/release-maintenance.py --apply
 ```
 
-需要精简当前正式版说明时，用 `--notes-file <正文文件>` 配合 `--apply`；维护脚本会补齐客户端下载区，并同步正文、说明附件及 SHA256。
+签名前运行 `--prepare-dir`，可配合 `--notes-file <正文文件>`。将生成的 `release-notes.md` 用作 GitHub Release 正文。发布后的 `--apply` 仅校验并清理，禁止补传未签名资产或改写已签署的说明。
 
 - 按发布时间保留最近 10 个已发布 Release，草稿不计入也不删除。
-- 按安装包中的版本号定位各平台最新正式版客户端。如果仅在待删版本中，先将安装包及校验文件原样复制到保留的最新正式版；核对下载前后 SHA256 和大小，版本与文件名不变。
-- 更新最新正式版的客户端下载链接，再读回确认客户端均已在保留范围内，最后删除旧 Release。复制、校验、链接更新失败或过程中版本清单变化时停止，不继续删除。
+- 按安装包中的版本号定位各平台最新正式版客户端。如果仅在待删版本中，在签名前将安装包及校验文件原样复制到候选目录；核对下载前后 SHA256 和大小，版本与文件名不变。Linux 客户端仍在保留范围内但旧宿主没有签名清单或缺少对应记录时，也要在签名前原样带入候选。已有签名无效或与附件冲突时中止。
+- 签名前补齐真实下载链接，发布后读回原始附件和校验文件摘要，用仓库内置公钥校验新宿主签名、清单记录、Linux 更新包及发布说明，最后删除旧 Release。缺少任何待迁移附件时停止，等下一版签名前补齐。复制、校验、链接更新失败或过程中版本清单变化时停止，不继续删除。
 - 清理后读回数量和客户端下载位置；Git 标签保留。当前已有不足 10 个版本时不补造版本。
 
 维护脚本的无网络测试：`python3 scripts/release-verify/release-maintenance.test.py`。
@@ -165,7 +179,7 @@ test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT" || exit 1
 
 禁止使用 `OPENBOX_ALLOW_DIRTY`、`OPENBOX_ALLOW_DEV_VERSION` 发布。逐一核对 x64、arm64 完整包及 app 组件的 `meta.json`，确认 `version`、`arch`、`sourceCommit`、`geoVersion` 和 `panelRuntime=go-static`。检查完整包内程序和面板资源属主为 `0:0`。核对独立 `install.sh`、`update.sh`、`uninstall.sh` 及各自 SHA256，独立 `update.sh` 要与完整包内文件逐字节相同。
 
-Docker 用同批完整包和同一提交的 `docker/` 构建。下列步骤每个架构单独执行。默认镜像标签均为 `open-box:X.Y.Z`，切换架构前先保存对应镜像并核对归档。不要覆盖正在使用的镜像引用。
+Docker 用同批完整包和同一提交的 `docker/` 构建。脚本要求 HEAD、候选包和指定提交一致，拒绝未提交的 Docker 输入并从该提交导出构建上下文。下列步骤每个架构单独执行。默认镜像标签均为 `open-box:X.Y.Z`，切换架构前先保存对应镜像并核对归档。不要覆盖正在使用的镜像引用。
 
 ```sh
 EXPECTED_COMMIT="$EXPECTED_COMMIT" sh scripts/build-docker.sh "$ARCH" "$OUT" || exit 1
@@ -175,6 +189,7 @@ EXPECTED_COMMIT="$EXPECTED_COMMIT" sh scripts/build-docker.sh "$ARCH" "$OUT" || 
 路由器打包会自动签署当前目录中的公开附件。加入 Docker、客户端、`release-notes.md` 和校验文件后，在验收前对最终附件目录再签一次。仅发客户端也按对应 Release 标签执行。`OUT` 使用绝对路径，目录中只放本次需要公开的文件。
 
 ```sh
+python3 scripts/release-verify/release-maintenance.py --prepare-dir "$OUT" --tag "$TAG" || exit 1
 go -C core/engine run ../../scripts/sign-release-manifest.go --version "$TAG" --dir "$OUT" || exit 1
 ```
 
@@ -186,6 +201,8 @@ go -C core/engine run ../../scripts/sign-release-manifest.go --version "$TAG" --
 
 `192.168.3.1` 仅允许只读检查。核对 SSH 目标和端口后再启动安装验收，脚本会停止服务、备份、卸载并恢复数据。每套环境都要完成全新安装、从当前公开版升级、启动、核心功能回归，记录版本号、提交、测试项、结果与清理情况。任何一项失败都先修复并重新验收。
 
+每轮卸载前都重新备份当前数据。还原前先确认测试内核已停止，替换后按原运行状态和自启设置复核。若 `/root/ob-verify-backup/data-etc.tar.gz` 存在，先停止验收，核对原数据、快照与实例归属，完成恢复并复核后再移走该快照。其他验收项失败但恢复已通过时，留证归档单独存入 `restored.XXXXXX/`，下轮不会复用。排障完成后按清理要求移除留证归档。
+
 | 环境 | 目标 | 重点 |
 | --- | --- | --- |
 | OpenWrt | `192.168.3.35` | 面板 3036、LuCI、DNS、真实代理流量 |
@@ -193,26 +210,27 @@ go -C core/engine run ../../scripts/sign-release-manifest.go --version "$TAG" --
 | Docker | `192.168.3.210` | 宿主 `192.168.3.21`，检查实际容器网络、挂载及升级后数据 |
 
 Docker 宿主预加载并校验旧版及候选镜像后，执行
-`TAG="$TAG" OLD_TAG="$OLD_TAG" EXPECTED_COMMIT="$COMMIT" sh scripts/release-verify/verify-docker.sh > docker-check.json`。
+`TAG="$TAG" OLD_TAG="$OLD_TAG" EXPECTED_COMMIT="$EXPECTED_COMMIT" sh scripts/release-verify/verify-docker.sh > docker-check.json`。
 默认仅做隔离安装、挂载升级、健康和双内核配置检查，不代表已验收 .210。
 核对目标并准备恢复方案后，加 `--upgrade-existing` 才会更新实际网关。仅对无引用的专用测试标签使用 `--remove-old-test-image`。
 
 在本机启动候选镜像。用 `--scripts` 指定同批安装脚本目录，避免读到工作区后续改动。
 
 ```sh
-python3 scripts/release-verify/fake-mirror.py --dir "$OUT" --scripts "$OUT" --tag "$TAG" --port 8765
+export TAG EXPECTED_COMMIT
+python3 scripts/release-verify/fake-mirror.py --dir "$OUT" --scripts "$OUT" --tag "$TAG" --port 8765 -- "$SHELL"
 ```
 
-另开终端，设置相同的 `TAG`、`EXPECTED_COMMIT` 和验证机可访问的 `MIRROR`。下列主机名是假定已核实指向对应开发机的 SSH 别名。
+在镜像脚本启动的子终端内设置验证机可访问的 `MIRROR`。本轮镜像验收结束后退出子终端，脚本会自动停止本次镜像并核验端口释放，随后回到外层受管终端。若镜像验收失败，在两层终端均以非零状态退出，保留恢复材料。下列主机名是假定已核实指向对应开发机的 SSH 别名。
 
 ```sh
 sh scripts/release-verify/run-host.sh openbox-dev install MIRROR="$MIRROR" TAG="$TAG" EXPECTED_COMMIT="$EXPECTED_COMMIT" PORT=3036
 sh scripts/release-verify/run-host.sh ubuntu23 install MIRROR="$MIRROR" TAG="$TAG" EXPECTED_COMMIT="$EXPECTED_COMMIT" PORT=2026
-sh scripts/release-verify/run-host.sh openbox-dev upgrade MIRROR="$MIRROR" TAG="$TAG" EXPECTED_COMMIT="$EXPECTED_COMMIT" PORT=3036
-sh scripts/release-verify/run-host.sh ubuntu23 upgrade MIRROR="$MIRROR" TAG="$TAG" EXPECTED_COMMIT="$EXPECTED_COMMIT" PORT=2026
+sh scripts/release-verify/run-host.sh openbox-dev upgrade OLD_TAG="$OLD_TAG" MIRROR="$MIRROR" TAG="$TAG" EXPECTED_COMMIT="$EXPECTED_COMMIT" PORT=3036
+sh scripts/release-verify/run-host.sh ubuntu23 upgrade OLD_TAG="$OLD_TAG" MIRROR="$MIRROR" TAG="$TAG" EXPECTED_COMMIT="$EXPECTED_COMMIT" PORT=2026
 ```
 
-逐项确认成功再继续。升级默认从 `https://ghfast.top` 获取旧版，可加 `OLD_MIRROR=direct` 或指定已核验的上一正式版镜像。核对旧版安装日志及实际升级起点。测试脚本取得所需脚本后才卸载，恢复材料位于 `/root/ob-verify-backup`。失败后保留恢复材料，复核原配置、数据库、面板端口和内核正常后再清理。
+逐项确认成功再继续。先将 `OLD_TAG` 设为上一个已发布的正式版（须早于候选版）。脚本核对实际安装版本和升级后版本。升级默认从 `https://ghfast.top` 获取旧版，可加 `OLD_MIRROR=direct` 或指定已核验的上一正式版镜像。核对旧版安装日志及实际升级起点。测试脚本取得所需脚本后才卸载，恢复材料位于 `/root/ob-verify-backup`。失败后保留恢复材料，复核原配置、数据库、面板端口和内核正常后再清理。
 
 Docker 先用临时容器、独立网络和数据目录验证新装。再核对 `.210` 原有安装方式、配置和镜像 ID，按[Docker 升级流程](../../docker/README.md#升级)在原挂载上验证升级。校验安装后的 `meta.json`、容器健康、持久化和连通性。仅检查宿主或仅启动临时容器均不足以完成 `.210` 验收。
 
@@ -222,7 +240,7 @@ Docker 先用临时容器、独立网络和数据目录验证新装。再核对 
 sh scripts/release-verify/arm64-vm.sh "$OUT/open-box-$TAG-linux-arm64.tar.gz"
 ```
 
-改过升级回退逻辑时，另用隔离的故障测试包和独立镜像验证启动失败后整体回退。不得修改正式候选产物。核对故障版本 `BAD_TAG` 升级失败，原版本、提交、面板和内核均已恢复。
+改过升级回退逻辑时，另用隔离的故障测试包和独立镜像验证启动失败后整体回退。不得修改正式候选产物。核对日志依次记录故障版本 `BAD_TAG` 已装入、启动失败、SQLite 快照还原并读回校验、整体回退完成，原版本、提交、面板和内核均已恢复且无事务残留。下载或预检失败不能通过本项。
 
 ```sh
 sh scripts/release-verify/run-host.sh openbox-dev rollback MIRROR="$BAD_MIRROR" TAG="$TAG" EXPECTED_COMMIT="$EXPECTED_COMMIT" BAD_TAG="$BAD_TAG"

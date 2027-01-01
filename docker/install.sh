@@ -104,7 +104,7 @@ awk -v lan="$LAN_IP" -v gateway="$GATEWAY" -v subnet="$SUBNET" '
 ' || die 'IP、网段或网关不匹配；容器地址不能是网关、网络或广播地址。'
 if ip -o -4 addr show dev "$INTERFACE" | awk -v lan="$LAN_IP" '{split($4,a,"/");if(a[1]==lan)found=1} END{exit !found}'; then die '容器 IP 不能与宿主网卡 IP 相同。'; fi
 
-old_id= old_running=false old_name= old_network= old_ip= complete=0 TEMP= locked=0 config_tmp=
+old_id= core_was_running=0 old_running=false old_name= old_network= old_ip= complete=0 TEMP= locked=0 config_tmp=
 cidfile="$DIR/.install.lock/replacement.cid"
 port_file="$DIR/data/panel-port"
 port_backup="$DIR/.install.lock/panel-port"
@@ -354,6 +354,16 @@ else
 fi
 mkdir -p "$DIR/etc" "$DIR/data"
 if [ -n "$old_id" ]; then
+ # Probe immediately before stopping. A failed docker exec is not a stopped core.
+ if [ "$old_running" = true ]; then
+  status_rc=0
+  core_status=$(docker exec "$old_id" /opt/open-box/docker/bin/openbox-ctl running) || status_rc=$?
+  case "$status_rc:$core_status" in
+   0:running) core_was_running=1 ;;
+   3:inactive) ;;
+   *) die '无法确认原容器的内核状态，已停止升级。' ;;
+  esac
+ fi
  old_name="$NAME-previous-$$"
  [ "$old_running" != true ] || docker stop -t 30 "$old_id" >/dev/null
  docker rename "$old_id" "$old_name"
@@ -382,6 +392,22 @@ while [ "$count" -lt 30 ]; do
  count=$((count+1)); sleep 1
 done
 [ "$ready" = 1 ] || die "启动失败，请查看 docker logs ${NAME}。"
+if [ "$core_was_running" = 1 ]; then
+ # Check the data path without relying on an external site. Do not let NO_PROXY
+ # bypass the mixed listener just because the health endpoint is on loopback.
+ count=0
+ until docker exec "$new_id" sh -ec '
+  /opt/open-box/docker/bin/openbox-ctl running >/dev/null
+  test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1
+  ip -o link show up dev openbox-tun | grep -q openbox-tun
+  curl -fsS --max-time 2 --noproxy "" --proxy http://127.0.0.1:7891 \
+    "http://127.0.0.1:$1/api/health" | grep -Fq "\"ok\":true"
+ ' sh "$PANEL_PORT" >/dev/null 2>&1; do
+  count=$((count+1))
+  [ "$count" -lt 30 ] || die '新容器的内核或转发未恢复，正在回退。'
+  sleep 1
+ done
+fi
 umask 077
 config_tmp=$(mktemp "$DIR/.install.env.XXXXXX")
 printf '%s\n' "NAME=$NAME" "NETWORK=$NETWORK" "DRIVER=$DRIVER" "INTERFACE=$INTERFACE" "SUBNET=$SUBNET" "GATEWAY=$GATEWAY" "LAN_IP=$LAN_IP" "PANEL_PORT=$PANEL_PORT" "IMAGE=$IMAGE" > "$config_tmp"

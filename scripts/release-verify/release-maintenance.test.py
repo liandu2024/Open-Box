@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -214,12 +215,20 @@ class RetentionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'checksum'):
             m.plan(rs)
 
-    def test_failed_carry_never_deletes(self):
+    def test_pending_carry_never_modifies_a_published_release(self):
         rs = [release(i, '0.1.10' if i == 1 else None) for i in range(1, 12)]
-        with patch.object(m, 'inventory', return_value=rs), patch.object(m, 'preserve_client', side_effect=RuntimeError('download failed')), patch.object(m, 'gh') as gh, patch('sys.argv', ['maintenance', '--apply']):
-            with self.assertRaisesRegex(RuntimeError, 'download failed'):
-                m.main()
-            self.assertFalse(any(call.args[:2] == ('release', 'delete') for call in gh.call_args_list))
+        fake = FakeGitHub(rs, {})
+        with self.assertRaisesRegex(ValueError, 'prepare-dir'):
+            self._run_apply(fake)
+        self.assertFalse(any(a[0] == 'release' for a in fake.calls))
+
+    def _signed_fixture(self, fake):
+        current = fake._by_tag('v0.1.11')
+        current['body'] = m.with_client_links('Changes', m.client_assets(fake.releases))
+        name = 'release-notes.md'
+        attach_client(current, name, *make_client_files(name, current['body'].encode()), blobs=fake.blobs)
+        return {name: dict(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+                for (tag, name), data in fake.blobs.items() if tag == current['tag_name']}
 
     def _run_apply(self, fake):
         with patch.object(m, 'gh', side_effect=fake), patch('sys.argv', ['maintenance', '--apply']), patch('sys.stdout', new=io.StringIO()):
@@ -335,32 +344,102 @@ class RetentionTests(unittest.TestCase):
             attach_client(rs[0], name, good_bin, good_chk, include_digest=include_meta, include_size=include_meta, blobs=blobs)
             attach_client(rs[-1], name, good_bin, good_chk, include_digest=include_meta, include_size=include_meta, blobs=blobs)
             fake = FakeGitHub(rs, blobs)
-            self._run_apply(fake)
+            with patch.object(m, 'signed_assets', return_value=self._signed_fixture(fake)):
+                self._run_apply(fake)
             self.assertEqual(fake.deleted_tags, ['v0.1.1'])
             self.assertEqual(len(fake.releases), 10)
             self.assertIn(name, {a['name'] for a in fake._by_tag('v0.1.11')['assets']})
 
-    def test_initial_carry_uses_unified_verifier_without_api_digest_and_blocks_corrupt_upload(self):
+    def test_preparation_carries_linux_before_signing_and_protects_the_final_pair(self):
+        name = 'open-box-desktop-linux-0.1.10-amd64.deb'
+        payload, checksum = make_client_files(name, b'linux-package')
+        releases = [release(i) for i in range(1, 11)]
+        blobs = {}
+        attach_client(releases[0], name, payload, checksum, blobs=blobs)
+        fake = FakeGitHub(releases, blobs)
+        with tempfile.TemporaryDirectory() as temp, patch.object(m, 'gh', side_effect=fake):
+            directory = Path(temp)
+            notes = directory / 'release-notes.md'
+            notes.write_text('Changes')
+            for _ in range(2):
+                m.prepare_release('example/test', releases, directory, 'v0.1.11')
+                self.assertEqual((directory / name).read_bytes(), payload)
+                self.assertEqual((directory / (name + '.sha256')).read_bytes(), checksum)
+                self.assertIn('releases/download/v0.1.11/' + name, notes.read_text())
+                self.assertEqual(m.parse_checksum_file((directory / 'release-notes.md.sha256').read_bytes(),
+                                                       notes.name), m.sha256_file(notes))
+            self.assertFalse(any(a[:2] in [('release','upload'), ('release','delete')] for a in fake.calls))
+            (directory / name).write_bytes(b'corrupt')
+            with self.assertRaisesRegex(ValueError, 'checksum'):
+                m.prepare_release('example/test', releases, directory, 'v0.1.11')
+
+        releases.append(release(11))
+        attach_client(releases[-1], name, payload, checksum, blobs=fake.blobs)
+        signed = self._signed_fixture(fake)
+        for missing in [name, name + '.sha256', 'release-notes.md', 'release-notes.md.sha256']:
+            for missing_record in [True, False]:
+                records = dict(signed)
+                if missing_record:
+                    del records[missing]
+                else:
+                    records[missing] = dict(records[missing], sha256='0' * 64)
+                with patch.object(m, 'signed_assets', return_value=records), self.assertRaisesRegex(ValueError, 'signed asset'):
+                    self._run_apply(fake)
+                self.assertFalse(fake.deleted_tags)
+        with patch.object(m, 'signed_assets', side_effect=ValueError('invalid signature')), self.assertRaisesRegex(ValueError, 'signature'):
+            self._run_apply(fake)
+        self.assertFalse(fake.deleted_tags)
+        with patch.object(m, 'signed_assets', return_value=signed) as verify:
+            self._run_apply(fake)
+            verify.assert_called_once_with('liandu2024/Open-Box', 'v0.1.11')
+        self.assertEqual(fake.deleted_tags, ['v0.1.1'])
+
+    def test_linux_in_retained_window_must_have_a_usable_host_before_signing(self):
+        name = 'open-box-desktop-linux-0.1.10-amd64.deb'
+        for mode in ('legacy', 'missing-record', 'signed', 'mismatch'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                notes = root / 'release-notes.md'
+                notes.write_text('Changes')
+                rs = [release(9), release(10)]
+                blobs = {}
+                attach_client(rs[0], name, *make_client_files(name, b'linux'), blobs=blobs)
+                records = {n: dict(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+                           for (_, n), data in blobs.items()}
+                if mode != 'legacy':
+                    rs[0]['assets'].append({'name': 'open-box-release-manifest.json'})
+                if mode == 'missing-record':
+                    del records[name]
+                if mode == 'mismatch':
+                    records[name]['sha256'] = '0' * 64
+                fake = FakeGitHub(rs, blobs)
+                with patch.object(m, 'gh', side_effect=fake), patch.object(m, 'signed_assets', return_value=records):
+                    if mode == 'mismatch':
+                        with self.assertRaisesRegex(ValueError, 'signature disagrees'):
+                            m.prepare_release('example/test', rs, root, 'v0.1.11')
+                        self.assertFalse((root / name).exists())
+                        continue
+                    m.prepare_release('example/test', rs, root, 'v0.1.11')
+                    self.assertEqual((root / name).exists(), mode != 'signed')
+                    self.assertEqual('v0.1.11/' + name in notes.read_text(), mode != 'signed')
+
+    def test_prepare_fails_if_original_pair_corrupt_or_missing(self):
         name = 'open-box-android-0.1.10.apk'
-        good_bin, good_chk = make_client_files(name, b'valid-apk-payload-0.1.10')
-
-        # Corrupt upload without API digest: verifier downloads uploaded file back and blocks deletion
-        rs_bad = [release(i) for i in range(1, 12)]
-        blobs_bad = {}
-        attach_client(rs_bad[0], name, good_bin, good_chk, include_digest=False, blobs=blobs_bad)
-        fake_bad = FakeGitHub(rs_bad, blobs_bad, upload_include_digest=False, upload_corrupt_name=name)
-        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
-            self._run_apply(fake_bad)
-        self.assertEqual(len(fake_bad.deleted_tags), 0)
-
-        # Clean upload without API digest: verifier downloads back, confirms match, deletes old release
-        rs_ok = [release(i) for i in range(1, 12)]
-        blobs_ok = {}
-        attach_client(rs_ok[0], name, good_bin, good_chk, include_digest=False, blobs=blobs_ok)
-        fake_ok = FakeGitHub(rs_ok, blobs_ok, upload_include_digest=False)
-        self._run_apply(fake_ok)
-        self.assertEqual(fake_ok.deleted_tags, ['v0.1.1'])
-        self.assertEqual(len(fake_ok.releases), 10)
+        payload, checksum = make_client_files(name, b'good')
+        rs = [release(i) for i in range(1, 11)]
+        blobs = {}
+        attach_client(rs[0], name, b'bad', checksum, include_digest=False, blobs=blobs)
+        fake = FakeGitHub(rs, blobs)
+        with tempfile.TemporaryDirectory() as temp, patch.object(m, 'gh', side_effect=fake):
+            root = Path(temp)
+            (root / 'release-notes.md').write_text('Changes')
+            with self.assertRaisesRegex(ValueError, 'checksum'):
+                m.prepare_release('example/test', rs, root, 'v0.1.11')
+            self.assertFalse((root / name).exists())
+            fake.blobs.clear()
+            with self.assertRaisesRegex(RuntimeError, 'not found'):
+                m.prepare_release('example/test', rs, root, 'v0.1.11')
+            self.assertFalse(fake.deleted_tags)
 
     def test_standalone_retained_client_corrupt_checksum_blocks_deletion(self):
         old_name = 'open-box-android-0.1.9.apk'

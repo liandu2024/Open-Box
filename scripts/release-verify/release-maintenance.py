@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Plan release retention; --apply preserves client downloads before deleting old Releases."""
+"""Prepare retained clients before signing. Verify signed publication before pruning releases."""
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -217,27 +218,55 @@ def verify_client_asset(repo, release, name, expected=None, local_dir=None):
     return verified
 
 
-def verify_retained_clients(repo, clients_now, removed_now, verified_sources=None):
-    """Before deleting any old Release, verify every retained-window client asset is consistent and matches its source."""
-    verified_sources = verified_sources or {}
-    for platform, item in clients_now.items():
-        retained_rel = item['release']
+def signed_assets(repo, tag):
+    """Use the exact same trust anchor and manifest rules as the client updater."""
+    filename = 'open-box-release-manifest.json'
+    with tempfile.TemporaryDirectory(prefix='openbox-verify-signature-') as tmp:
+        gh('release', 'download', tag, '--repo', repo, '--pattern', filename,
+           '--pattern', filename + '.sig', '--dir', tmp)
+        engine = Path(__file__).resolve().parents[2] / 'core/engine'
+        manifest = json.loads(subprocess.check_output([
+            'go', '-C', str(engine), 'run', '../../scripts/sign-release-manifest.go',
+            '--verify', '--version', tag, '--dir', str(Path(tmp).resolve())]))
+        return {record['name']: record for record in manifest['assets']}
+
+
+def require_signed_pair(records, verified):
+    for suffix, prefix in [('', ''), ('.sha256', 'checksum_')]:
+        name = verified['name'] + suffix
+        record = records.get(name)
+        if not record or (record['size'], record['sha256']) != (verified[prefix+'size'], verified[prefix+'digest']):
+            raise ValueError(f'Missing or mismatched signed asset: {name}; nothing deleted')
+
+
+def verify_publication(repo, clients, removed, current):
+    manifests = {}
+    for platform, item in clients.items():
+        retained = item['release']
         name = item['asset']['name']
-        sources = matching_removed_sources(removed_now, name)
-        key = (platform, name)
-        if key in verified_sources:
-            verified_source_id, expected = verified_sources[key]
-            for source_rel in sources:
-                if source_rel['id'] != verified_source_id:
-                    verify_client_asset(repo, source_rel, name, expected=expected)
-            verify_client_asset(repo, retained_rel, name, expected=expected)
-        elif sources:
-            expected = None
-            for source_rel in sources:
-                expected = verify_client_asset(repo, source_rel, name, expected=expected)
-            verify_client_asset(repo, retained_rel, name, expected=expected)
-        else:
-            verify_client_asset(repo, retained_rel, name)
+        sources = matching_removed_sources(removed, name)
+        expected = None
+        for source in sources:
+            expected = verify_client_asset(repo, source, name, expected=expected)
+        actual = verify_client_asset(repo, retained, name, expected=expected)
+        # Migrated assets must be covered by their new host. Linux uses the
+        # signed record even when its existing host remains in the window.
+        if sources or retained['id'] == current['id'] or platform == 'Linux amd64':
+            tag = retained['tag_name']
+            if tag not in manifests:
+                manifests[tag] = signed_assets(repo, tag)
+            require_signed_pair(manifests[tag], actual)
+    tag = current['tag_name']
+    notes = current.get('body') or ''
+    desired = with_client_links(notes, clients)
+    if desired.strip() != notes.strip():
+        raise ValueError('Client links differ from signed publication; prepare them before signing')
+    verified = verify_client_asset(repo, current, 'release-notes.md')
+    if verified['digest'] != hashlib.sha256(desired.encode()).hexdigest():
+        raise ValueError('Published release body differs from release-notes.md')
+    if tag not in manifests:
+        manifests[tag] = signed_assets(repo, tag)
+    require_signed_pair(manifests[tag], verified)
 
 
 def inventory(repo):
@@ -290,7 +319,10 @@ def with_client_links(body, latest):
     # Older panels render HTML comments literally. Keep public notes marker-free,
     # and use the visible heading to replace this section on subsequent runs.
     lines = ['### 客户端下载', '']
-    for platform, item in latest.items():
+    for platform in CLIENTS:
+        if platform not in latest:
+            continue
+        item = latest[platform]
         asset = item['asset']
         version = re.fullmatch(CLIENTS[platform], asset['name'])[1]
         lines.append(f"- [{platform} · {version}]({asset['browser_download_url']})")
@@ -305,46 +337,86 @@ def with_client_links(body, latest):
     return body.rstrip() + '\n\n' + section + '\n'
 
 
-def publish_notes(repo, tag, body):
-    # The updater also downloads this asset when the GitHub API is unavailable.
-    with tempfile.TemporaryDirectory(prefix='openbox-release-notes-') as tmp:
-        note = Path(tmp) / 'release-notes.md'
-        note.write_text(body)
-        checksum = Path(tmp) / 'release-notes.md.sha256'
-        checksum.write_text(hashlib.sha256(note.read_bytes()).hexdigest() + '  release-notes.md\n')
-        gh('release', 'upload', tag, str(note), str(checksum), '--repo', repo, '--clobber')
-        gh('release', 'edit', tag, '--repo', repo, '--notes-file', str(note))
-    remote = json.loads(gh('api', f'repos/{repo}/releases/tags/{tag}'))
-    assert remote['body'].strip() == body.strip(), 'Published release body mismatch'
-    asset = next(a for a in remote['assets'] if a['name'] == 'release-notes.md')
-    assert asset.get('digest') == 'sha256:' + hashlib.sha256(body.encode()).hexdigest(), 'Published notes digest mismatch'
-
-
-def preserve_client(repo, item, target):
-    source, asset = item['release'], item['asset']
-    name = asset['name']
-    if any(a['name'] in (name, name + '.sha256') for a in target.get('assets', [])):
-        raise ValueError(f'Conflicting client asset in target release: {name}')
-    with tempfile.TemporaryDirectory(prefix='openbox-preserve-client-') as tmp:
-        gh('release', 'download', source['tag_name'], '--repo', repo, '--pattern', name, '--pattern', name + '.sha256', '--dir', tmp)
-        verified = verify_client_asset(repo, source, name, local_dir=tmp)
-        binary = Path(tmp) / name
-        checksum = Path(tmp) / (name + '.sha256')
-        gh('release', 'upload', target['tag_name'], str(binary), str(checksum), '--repo', repo)
-    current = json.loads(gh('api', f"repos/{repo}/releases/{target['id']}"))
-    verify_client_asset(repo, current, name, expected=verified)
-    return verified
+def prepare_release(repo, releases, directory, tag, notes_file=None):
+    """Forecast the retained window with the candidate in first place. No remote writes."""
+    if not re.fullmatch(r'v[0-9]+(?:[.][0-9]+){2,3}', tag):
+        raise ValueError('Invalid candidate release tag')
+    if any(not r.get('draft') and r['tag_name'] == tag for r in releases):
+        raise ValueError('Cannot change the assets of an already published release')
+    notes = directory / 'release-notes.md'
+    checksum = directory / 'release-notes.md.sha256'
+    if notes.is_symlink() or checksum.is_symlink():
+        raise ValueError('Refusing to overwrite linked release notes')
+    body = (notes_file or notes).read_text()
+    target = dict(id='candidate', tag_name=tag, published_at='9999', assets=[])
+    def candidate_asset(name):
+        return dict(name=name, browser_download_url=f'https://github.com/{repo}/releases/download/{tag}/{name}')
+    for path in sorted(directory.iterdir()):
+        if any(re.fullmatch(pattern, path.name) for pattern in CLIENTS.values()):
+            pair = [path, directory / (path.name + '.sha256')]
+            if any(f.is_symlink() or not f.is_file() for f in pair):
+                raise ValueError(f'Missing or linked candidate pair: {path.name}')
+            target['assets'].extend(candidate_asset(f.name) for f in pair)
+            actual = verify_client_asset(repo, target, path.name, local_dir=directory)
+            for source in matching_removed_sources(releases, path.name):
+                verify_client_asset(repo, source, path.name, expected=actual)
+    _, _, latest, carry, _ = plan([target, *releases])
+    linux = latest.get('Linux amd64')
+    linux_pair = None
+    if linux and linux['release'] is not target:
+        # Even a retained legacy host may predate signed manifests. Copy a
+        # verified pair into this candidate instead of linking to an unusable host.
+        host, name = linux['release'], linux['asset']['name']
+        manifest = 'open-box-release-manifest.json'
+        names = {asset['name'] for asset in host['assets']}
+        linux_pair = verify_client_asset(repo, host, name)
+        if manifest not in names and manifest + '.sig' not in names:
+            carry['Linux amd64'] = linux
+        else:
+            records = signed_assets(repo, host['tag_name'])
+            if name not in records or name + '.sha256' not in records:
+                carry['Linux amd64'] = linux
+            for suffix, prefix in [('', ''), ('.sha256', 'checksum_')]:
+                record = records.get(name + suffix)
+                if record and (record['size'], record['sha256']) != (linux_pair[prefix+'size'], linux_pair[prefix+'digest']):
+                    raise ValueError(f'Linux host signature disagrees with published pair: {name}')
+    for item in carry.values():
+        name = item['asset']['name']
+        source = item['release']
+        if any((directory / f).exists() or (directory / f).is_symlink() for f in (name, name + '.sha256')):
+            raise ValueError(f'Candidate file conflict: {name}')
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            gh('release', 'download', source['tag_name'], '--repo', repo, '--pattern', name,
+               '--pattern', name + '.sha256', '--dir', tmp)
+            baseline = linux_pair if item is linux else None
+            verified = verify_client_asset(repo, source, name, expected=baseline, local_dir=tmp)
+            for f in (name, name + '.sha256'):
+                os.link(Path(tmp) / f, directory / f)
+                target['assets'].append(candidate_asset(f))
+            verify_client_asset(repo, target, name, expected=verified, local_dir=directory)
+    _, _, latest, pending, _ = plan([target, *releases])
+    if pending:
+        raise ValueError('Incomplete candidate client set')
+    notes.write_text(with_client_links(body, latest))
+    checksum.write_text(sha256_file(notes) + '  release-notes.md\n')
+    print(f'Prepared {len(carry)} carried clients and release notes for {tag}. Sign the final directory now.')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', default='liandu2024/Open-Box')
     parser.add_argument('--apply', action='store_true')
-    parser.add_argument('--notes-file', type=Path, help='Replace latest stable notes, retaining latest client links')
+    parser.add_argument('--prepare-dir', type=Path, help='Prepare local candidate clients and notes before signing')
+    parser.add_argument('--tag', help='Unpublished candidate release tag')
+    parser.add_argument('--notes-file', type=Path, help='Source for candidate notes (only with --prepare-dir)')
     args = parser.parse_args()
     if not re.fullmatch(r'[\w.-]+/[\w.-]+', args.repo):
         parser.error('Invalid repository')
+    if bool(args.prepare_dir) != bool(args.tag) or (args.prepare_dir and args.apply) or (args.notes_file and not args.prepare_dir):
+        parser.error('Use --prepare-dir DIR --tag TAG [--notes-file FILE] before signing, separately from --apply')
     releases = inventory(args.repo)
+    if args.prepare_dir:
+        return prepare_release(args.repo, releases, args.prepare_dir, args.tag, args.notes_file)
     retained, removed, latest, carry, target = plan(releases)
     print(json.dumps({'keep': [r['tag_name'] for r in retained], 'delete': [r['tag_name'] for r in removed],
         'latestClients': {p: c['release']['tag_name'] for p, c in latest.items()},
@@ -353,10 +425,8 @@ def main():
         return
     if not target:
         raise ValueError('No stable release to maintain')
-    verified_sources = {}
-    for platform, item in carry.items():
-        verified = preserve_client(args.repo, item, target)
-        verified_sources[(platform, item['asset']['name'])] = (item['release']['id'], verified)
+    if carry:
+        raise ValueError('Unpublished client assets remain; run --prepare-dir before signing a new release; nothing deleted')
     refreshed = inventory(args.repo)
     kept_now, removed_now, clients_now, pending, current = plan(refreshed)
     # Concurrent publishing must be reviewed in another run, not silently delete a changed set.
@@ -366,12 +436,7 @@ def main():
         raise ValueError('Release deletion set changed; nothing deleted')
     if pending:
         raise ValueError('Latest clients remain outside retained window; nothing deleted')
-    if removed_now:
-        verify_retained_clients(args.repo, clients_now, removed_now, verified_sources)
-    body = args.notes_file.read_text() if args.notes_file else current.get('body', '')
-    body = with_client_links(body, clients_now)
-    if body != current.get('body', ''):
-        publish_notes(args.repo, current['tag_name'], body)
+    verify_publication(args.repo, clients_now, removed_now, current)
     for release in removed:
         gh('release', 'delete', release['tag_name'], '--repo', args.repo, '--yes')
     final = inventory(args.repo)

@@ -113,7 +113,21 @@ if (args[0] === 'run') {
  fs.writeFileSync(path.join(labels['com.openbox.install-dir'], 'data', 'panel-port'), port+'\\n');
  interrupt('run'); output(id);
 }
-if (args[0] === 'exec') { const c = state.containers[lookup(args[1])]; if (!c || !c.running || state.failedImages.includes(c.image)) fail(); output('{"ok":true}') }
+if (args[0] === 'exec') {
+ const c = state.containers[lookup(args[1])];
+ if (!c || !c.running || state.failedImages.includes(c.image)) fail();
+ if (args[2] === '/opt/open-box/docker/bin/openbox-ctl') {
+  if (state.coreState === 'error') fail();
+  if (state.coreState === 'running') output('running');
+  console.log('inactive'); save(); process.exit(3);
+ }
+ if (args[2] === 'sh') {
+  if (!args[4].includes('openbox-ctl running') || !args[4].includes('openbox-tun') ||
+      !args[4].includes('--noproxy "" --proxy http://127.0.0.1:7891') || state.forwardFailure) fail();
+  output('');
+ }
+ output('{"ok":true}')
+}
 fail();
 `
 const setup = (t, { arch = 'amd64', offline = true } = {}) => {
@@ -441,5 +455,37 @@ test('inspection errors and interrupts during a replacement never delete the inc
     assert.equal(removals.length, fault.interrupt === 'run' ? 1 : 0)
     assert.equal(fs.readFileSync(path.join(h.dir, 'install.env'), 'utf8'), config)
     assert.equal(fs.existsSync(path.join(h.dir, '.install.lock')), false)
+  }
+})
+
+test('F33 previously running gateway requires kernel and forwarding before commit', t => {
+  for (const [coreState, forwardFailure, ok] of [
+    ['running', true, false], ['running', false, true], ['inactive', true, true], ['error', false, false],
+  ]) {
+    const h = setup(t); firstInstall(h)
+    const state = h.state(), before = state.containers['open-box']
+    h.setState({...state, calls: [], coreState, forwardFailure})
+    const result = h.run(['--offline'])
+    assert.equal(result.status === 0, ok, result.stderr)
+    const after = h.state()
+    assert.equal(after.containers['open-box'].id !== before.id, ok)
+    assert.equal(after.containers['open-box'].running, true)
+    assert.equal(after.calls.some(c => c[1] === 'exec' && c[3] === 'sh'), coreState === 'running')
+    if (coreState === 'error') assert.ok(!after.calls.some(c => c[1] === 'stop'))
+    if (!ok) assert.deepEqual(after.containers, state.containers)
+  }
+})
+
+test('F33 forwarding probe requires every component, including real health JSON', () => {
+  const probe = fs.readFileSync(installer, 'utf8').split(`until docker exec "$new_id" sh -ec '`)[1]
+    .split(`' sh "$PANEL_PORT"`)[0].replace('/opt/open-box/docker/bin/openbox-ctl', 'ctl')
+  for (const fault of ['core', 'forward', 'tun', 'health', '']) {
+    const result = spawnSync('sh', ['-ec', `
+      ctl() { [ "$fault" != core ]; }
+      cat() { [ "$fault" = forward ] && echo 0 || echo 1; }
+      ip() { [ "$fault" != tun ] && echo openbox-tun; }
+      curl() { [ "$fault" = health ] && echo '{"ok":false}' || echo '{"ok":true,"pid":12}'; }
+      ${probe}`, 'sh', '3036'], { env: { ...process.env, fault } })
+    assert.equal(result.status === 0, !fault, fault)
   }
 })

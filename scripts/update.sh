@@ -2376,8 +2376,11 @@ restore_upgrade_database() {
     if [ -f "$_db_backup/$_db_name" ]; then
       # 组件交换失败时原数据库通常未变，省掉再次占用一整份数据库空间。
       cmp -s "$_db_backup/$_db_name" "$_db_dst" 2>/dev/null || copy_upgrade_file "$_db_backup/$_db_name" "$_db_dst" || return 1
+      _db_hash=$(awk -v name="$_db_name" '$1 == name { print $2 }' "$UPGRADE_TX/sqlite-snapshot") || return 1
+      [ "$(openbox_sha256 "$_db_dst")" = "$_db_hash" ] || return 1
     else
       rm -f "$_db_dst" || return 1
+      [ ! -e "$_db_dst" ] || return 1
     fi
   done
 }
@@ -3652,7 +3655,11 @@ rollback_components() {
     fi
   done
   if [ -d "$UPGRADE_TX/data-backup" ] || [ -f "$UPGRADE_TX/sqlite-snapshot" ]; then
-    restore_upgrade_database || _rb_failed="$_rb_failed SQLite"
+    if restore_upgrade_database; then
+      info "rollback-check database-restored ${OLD_VERSION:-unknown}"
+    else
+      _rb_failed="$_rb_failed SQLite"
+    fi
   fi
   if [ -z "$_rb_failed" ]; then
     rm -f "$UPGRADE_TX/state" || return 1
@@ -3860,6 +3867,7 @@ else
 fi
 # 旧版本(.old)先留着:新版本的面板真的起来了才删(见下方),起不来还能整体回退
 write_upgrade_tx_state "verifying" || swap_failed "无法记录升级健康检查阶段。"
+info "rollback-check installed $NEW_VERSION"
 # ---- swap:end ----
 
 if [ "$PLATFORM" = "openwrt" ]; then
@@ -3926,11 +3934,13 @@ fi
 "$PANEL_SVC" enable || warn "设置面板开机自启失败,${RETRY_HINT}。"
 _upgrade_failure=""
 if ! "$PANEL_SVC" start; then
+  info "rollback-check startup-failed $NEW_VERSION"
   _upgrade_failure="新面板启动命令失败"
 else
   PANEL_STARTED=1
   info "等待新版本的面板应答..."
   if ! panel_healthy "${OPENBOX_UPDATE_HEALTH_WAIT:-90}" "$NEW_VERSION"; then
+    info "rollback-check startup-failed $NEW_VERSION"
     _upgrade_failure="新面板进程或版本校验失败"
   elif [ ! -s "$INSTALL_ROOT/meta.json" ] || ! grep -q '"version"' "$INSTALL_ROOT/meta.json" 2>/dev/null || { [ -e "$INSTALL_ROOT/data/openbox.sqlite" ] && [ ! -s "$INSTALL_ROOT/data/openbox.sqlite" ]; }; then
     _upgrade_failure="新面板配置不可读"
@@ -3950,6 +3960,7 @@ if [ -n "$_upgrade_failure" ]; then
     "$PANEL_SVC" start >/dev/null 2>&1 || die "${_upgrade_failure}，旧文件已还原，但原面板启动失败。"
     PANEL_STARTED=1
     restart_core || die "${_upgrade_failure}，旧文件已还原，但原服务未恢复。$CORE_MSG"
+    info "rollback-check restored ${OLD_VERSION:-unknown}"
     die "${_upgrade_failure}，已整体回退到 ${OLD_VERSION:-升级前的版本}。$CORE_MSG 请检查 ${PANEL_LOG_HINT}。"
   fi
   die "${_upgrade_failure}，回退也失败了(没能挪回:$_rb_failed)，请检查 $INSTALL_ROOT 下对应的 .old 目录。"
